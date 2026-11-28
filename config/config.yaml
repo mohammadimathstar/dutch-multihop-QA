@@ -1,0 +1,23 @@
+aws:
+  region: eu-central-1
+  profile: default
+
+s3:
+  bucket: dump-download-wikimedia-bucket
+
+  input:
+    wikidata: raw/wikidata/latest-all.json.bz2
+    wikipedia: raw/wikipedia/nl/nlwiki-20261001-pages-articles-multistream.xml.bz2
+    page_props: raw/wikipedia/nl/nlwiki-20261001-page_props.sql.gz
+
+  output:
+    base_prefix: dutch-multihop-qa/
+
+local:
+  temp_dir: data/temp
+  checkpoint_dir: data/checkpoints
+  log_dir: logs
+
+processing:
+  sample_size: 100
+  chunk_size: 1000
