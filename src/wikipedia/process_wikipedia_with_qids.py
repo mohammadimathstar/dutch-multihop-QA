@@ -5,6 +5,7 @@ import gzip
 import re
 from pathlib import Path
 from typing import Iterator
+from dataclasses import dataclass
 
 import boto3
 import mwparserfromhell
@@ -50,9 +51,6 @@ SPACY_MODEL = "nl_core_news_sm"
 # S3
 # ============================================================
 
-# def get_s3_client():
-#     return boto3.client("s3")
-
 def get_s3_client():
     return boto3.client(
         "s3",
@@ -65,20 +63,41 @@ def get_s3_client():
 # ============================================================
 
 QID_RE = re.compile(
-    rb"\((\d+),'wikibase_item','(Q\d+)',NULL\)"
+    rb"\(\s*(\d+)\s*,\s*"
+    rb"'wikibase_item'\s*,\s*"
+    rb"'(Q[1-9]\d*)'\s*,\s*"
+    rb"NULL\s*\)"
 )
+
+
+@dataclass
+class QIDMappingStats:
+    matched_rows: int = 0
+    unique_page_ids: int = 0
+    duplicate_rows: int = 0
 
 
 def load_qid_mapping(
     s3,
     bucket: str,
     key: str,
+    min_expected_mappings: int = 1,
 ) -> dict[int, str]:
+    """
+    Load the page_id -> Wikidata QID mapping from the compressed
+    MediaWiki page_props SQL dump.
+
+    Raises an error if:
+      - no mappings are found;
+      - fewer than min_expected_mappings are found;
+      - one page ID is associated with conflicting QIDs.
+
+    Identical duplicate rows are counted but do not cause failure.
+    """
 
     print("=" * 80)
     print("Loading page_id -> Wikidata QID mapping")
     print("=" * 80)
-
     print(f"s3://{bucket}/{key}")
 
     response = s3.get_object(
@@ -89,30 +108,64 @@ def load_qid_mapping(
     body = response["Body"]
 
     page_id_to_qid: dict[int, str] = {}
+    stats = QIDMappingStats()
 
-    with gzip.GzipFile(
-        fileobj=body,
-        mode="rb",
-    ) as gz:
+    try:
+        with gzip.GzipFile(
+            fileobj=body,
+            mode="rb",
+        ) as gz:
 
-        for line in gz:
+            for line_number, line in enumerate(gz, start=1):
 
-            for match in QID_RE.finditer(line):
+                for match in QID_RE.finditer(line):
 
-                page_id = int(match.group(1))
-                qid = match.group(2).decode("ascii")
+                    page_id = int(match.group(1))
+                    qid = match.group(2).decode("ascii")
 
-                page_id_to_qid[page_id] = qid
+                    stats.matched_rows += 1
 
-    body.close()
+                    previous_qid = page_id_to_qid.get(page_id)
 
-    print(
-        f"Loaded {len(page_id_to_qid):,} "
-        f"page -> QID mappings"
-    )
+                    if previous_qid is not None:
+
+                        if previous_qid != qid:
+                            raise ValueError(
+                                "Conflicting QIDs found for page ID "
+                                f"{page_id}: {previous_qid} vs {qid}. "
+                                f"SQL line: {line_number}"
+                            )
+
+                        stats.duplicate_rows += 1
+                        continue
+
+                    page_id_to_qid[page_id] = qid
+
+    finally:
+        body.close()
+
+    stats.unique_page_ids = len(page_id_to_qid)
+
+    print()
+    print("QID mapping statistics")
+    print("-" * 50)
+    print(f"Matched SQL rows       : {stats.matched_rows:,}")
+    print(f"Unique page IDs        : {stats.unique_page_ids:,}")
+    print(f"Identical duplicates   : {stats.duplicate_rows:,}")
+
+    if stats.unique_page_ids < min_expected_mappings:
+        raise RuntimeError(
+            "QID mapping validation failed. "
+            f"Found {stats.unique_page_ids:,} mappings, but expected "
+            f"at least {min_expected_mappings:,}. "
+            "Check the S3 key and SQL dump format."
+        )
+
+    print()
+    print("QID mapping loaded and basic validation passed.")
+    print("=" * 80)
 
     return page_id_to_qid
-
 
 # ============================================================
 # Wikipedia XML streaming
