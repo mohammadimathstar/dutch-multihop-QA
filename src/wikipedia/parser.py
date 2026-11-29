@@ -22,16 +22,25 @@ from mwparserfromhell.nodes import (
 # Data model
 # ============================================================
 
+
 @dataclass
 class HyperlinkCandidate:
     source_page_id: int
     source_title: str
     source_qid: Optional[str]
 
+    # Original hyperlink destination
     target_title: str
     target_page_id: Optional[int]
+
+    # Canonical destination after redirect resolution
+    resolved_target_title: Optional[str]
+    resolved_target_page_id: Optional[int]
+
+    # QID of the canonical destination
     target_qid: Optional[str]
 
+    # Visible hyperlink text
     anchor_text: str
 
     paragraph_id: int
@@ -47,6 +56,7 @@ class HyperlinkCandidate:
     sentence_end: int
 
     revision_id: Optional[int]
+
 
 
 # ============================================================
@@ -543,32 +553,37 @@ class WikipediaParser:
 
                 sentence_text = sentence.text
 
-                candidates.append(
-                    HyperlinkCandidate(
-                        source_page_id=page_id,
-                        source_title=title,
-                        source_qid=source_qid,
+                candidate = HyperlinkCandidate(
+                    source_page_id=page_id,
+                    source_title=title,
+                    source_qid=source_qid,
 
-                        target_title=link.target_title,
-                        target_page_id=None,
-                        target_qid=None,
+                    target_title=link.target_title,
+                    target_page_id=None,
 
-                        anchor_text=link.anchor_text,
+                    resolved_target_title=None,
+                    resolved_target_page_id=None,
 
-                        paragraph_id=paragraph_id,
-                        paragraph_text=paragraph_text,
+                    target_qid=None,
 
-                        sentence_id=sentence_id,
-                        sentence_text=sentence_text,
+                    anchor_text=link.anchor_text,
 
-                        mention_start=mention_start,
-                        mention_end=mention_end,
+                    paragraph_id=paragraph_id,
+                    paragraph_text=paragraph_text,
 
-                        sentence_start=sentence.start_char,
-                        sentence_end=sentence.end_char,
+                    sentence_id=sentence_id,
+                    sentence_text=sentence_text,
 
-                        revision_id=revision_id,
-                    )
+                    mention_start=mention_start,
+                    mention_end=mention_end,
+
+                    sentence_start=sentence.start_char,
+                    sentence_end=sentence.end_char,
+
+                    revision_id=revision_id,
                 )
+
+                candidates.append(candidate)
+
 
         return candidates
