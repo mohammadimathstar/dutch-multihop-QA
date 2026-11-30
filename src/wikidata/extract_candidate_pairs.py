@@ -1,71 +1,184 @@
 
-from __future__ import annotations
-
+import os
 import re
 import sqlite3
-from collections import Counter
+import logging
 from pathlib import Path
+from collections import Counter
 
 import boto3
 import pyarrow as pa
-import pyarrow.dataset as ds
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
-from pyarrow import fs
+import pyarrow.fs as pafs
 
 
-# ---------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 BUCKET = "dump-download-wikimedia-bucket"
 AWS_REGION = "eu-central-1"
 
-WIKIPEDIA_INPUT_PREFIX = (
-    "processed/wikipedia/nl/links-20261001/"
-)
+# Input: existing Wikipedia hyperlink extraction
+INPUT_PREFIX = "processed/wikipedia/nl/links-20261001-v2/"
 
+# Output: new Wikidata candidate datasets
 OUTPUT_PREFIX = (
-    "processed/wikidata/nl/candidate-pairs-20261001/"
+    "processed/wikidata/nl/"
+    "wikipedia-candidates-20261001/"
 )
 
-OUTPUT_FILENAME = "candidate-pairs.parquet"
+CANDIDATE_PREFIX = OUTPUT_PREFIX + "candidate-pairs/"
+EVIDENCE_PREFIX = OUTPUT_PREFIX + "evidence/"
 
+# Local temporary storage
 LOCAL_DIR = Path("data/temp/wikidata")
 SQLITE_PATH = LOCAL_DIR / "candidate-pairs.sqlite"
-LOCAL_OUTPUT_PATH = LOCAL_DIR / OUTPUT_FILENAME
+TEMP_DIR = LOCAL_DIR / "temp"
 
-SCAN_BATCH_SIZE = 100_000
-SQLITE_BATCH_SIZE = 10_000
-OUTPUT_BATCH_SIZE = 100_000
+# Processing
+BATCH_SIZE = 200_000
+PAIR_EXPORT_BATCH_SIZE = 100_000
 
-QID_PATTERN = re.compile(r"^Q[1-9]\d*$")
+# QID validation
+QID_PATTERN = r"^Q[1-9][0-9]*$"
+
+# Set True to delete existing output files before starting.
+# This does NOT delete the input Wikipedia files.
+OVERWRITE_OUTPUT = False
 
 
-# ---------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------
+# ============================================================
+# LOGGING
+# ============================================================
 
-def is_valid_qid(value) -> bool:
-    """Return True if value is a valid Wikidata QID."""
-    return isinstance(value, str) and bool(
-        QID_PATTERN.fullmatch(value.strip())
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# AWS CLIENTS
+# ============================================================
+
+s3_client = boto3.client(
+    "s3",
+    region_name=AWS_REGION,
+)
+
+s3_filesystem = pafs.S3FileSystem(
+    region=AWS_REGION,
+)
+
+
+# ============================================================
+# S3 UTILITIES
+# ============================================================
+
+def list_parquet_files(prefix):
+    """
+    Return all Parquet files under an S3 prefix.
+    Other files, such as checkpoint JSON files, are ignored.
+    """
+
+    paginator = s3_client.get_paginator("list_objects_v2")
+
+    files = []
+
+    for page in paginator.paginate(
+        Bucket=BUCKET,
+        Prefix=prefix,
+    ):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+
+            if key.endswith(".parquet"):
+                files.append(key)
+
+    files.sort()
+
+    return files
+
+
+def delete_s3_prefix(prefix):
+    """
+    Delete all objects under a specified output prefix.
+    Only used when OVERWRITE_OUTPUT=True.
+    """
+
+    paginator = s3_client.get_paginator("list_objects_v2")
+
+    keys = []
+
+    for page in paginator.paginate(
+        Bucket=BUCKET,
+        Prefix=prefix,
+    ):
+        for obj in page.get("Contents", []):
+            keys.append({"Key": obj["Key"]})
+
+    for i in range(0, len(keys), 1000):
+        batch = keys[i:i + 1000]
+
+        if batch:
+            s3_client.delete_objects(
+                Bucket=BUCKET,
+                Delete={"Objects": batch},
+            )
+
+    logger.info("Deleted existing objects under s3://%s/%s",
+                BUCKET, prefix)
+
+
+def upload_file(local_path, s3_key):
+    """
+    Upload a local file to S3.
+    """
+
+    s3_client.upload_file(
+        str(local_path),
+        BUCKET,
+        s3_key,
     )
 
 
-def create_sqlite_database(db_path: Path) -> sqlite3.Connection:
+def cleanup_local_file(local_path):
     """
-    Create a fresh SQLite database for aggregating
-    source-target pairs.
-
-    The table stores one row per unique directed pair.
-    mention_count stores the number of Wikipedia hyperlink
-    occurrences associated with that pair.
+    Safely remove a local temporary file.
     """
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if local_path.exists():
+            local_path.unlink()
+    except OSError as exc:
+        logger.warning(
+            "Could not delete temporary file %s: %s",
+            local_path,
+            exc,
+        )
 
-    conn = sqlite3.connect(db_path)
 
-    conn.execute("DROP TABLE IF EXISTS candidate_pairs")
+# ============================================================
+# SQLITE
+# ============================================================
+
+def initialize_database():
+    """
+    Initialize the local SQLite database.
+
+    One row per directed source-target QID pair.
+    """
+
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+    if SQLITE_PATH.exists():
+        SQLITE_PATH.unlink()
+
+    conn = sqlite3.connect(SQLITE_PATH)
 
     conn.execute("""
         CREATE TABLE candidate_pairs (
@@ -77,20 +190,24 @@ def create_sqlite_database(db_path: Path) -> sqlite3.Connection:
     """)
 
     conn.commit()
+
     return conn
 
 
-def save_pair_counts(
-    conn: sqlite3.Connection,
-    pair_counts: Counter,
-) -> None:
-    """Insert or update aggregated pair counts in SQLite."""
-    if not pair_counts:
+def update_candidate_pairs(conn, pairs):
+    """
+    Add occurrence counts to SQLite.
+
+    The pair direction is preserved:
+    source_qid -> target_qid
+    """
+
+    if not pairs:
         return
 
     rows = [
-        (source_qid, target_qid, count)
-        for (source_qid, target_qid), count in pair_counts.items()
+        (source, target, count)
+        for (source, target), count in pairs.items()
     ]
 
     conn.executemany("""
@@ -100,6 +217,7 @@ def save_pair_counts(
             mention_count
         )
         VALUES (?, ?, ?)
+
         ON CONFLICT(source_qid, target_qid)
         DO UPDATE SET
             mention_count =
@@ -109,154 +227,186 @@ def save_pair_counts(
     conn.commit()
 
 
-# ---------------------------------------------------------
-# Read Wikipedia Parquet files and extract unique pairs
-# ---------------------------------------------------------
+# ============================================================
+# QID FILTERING
+# ============================================================
 
-def extract_candidate_pairs(
-    conn: sqlite3.Connection,
-) -> dict:
+def filter_valid_qid_rows(table):
     """
-    Scan Wikipedia Parquet files on S3 and aggregate
-    unique source-target QID pairs.
-
-    Each input row represents a hyperlink occurrence.
-    Repeated occurrences of the same directed pair
-    increase its mention_count.
+    Keep records where both source_qid and target_qid
+    contain valid Wikidata identifiers.
     """
 
-    print("Connecting to S3...")
+    if "source_qid" not in table.column_names:
+        raise ValueError("Missing source_qid column")
 
-    s3_filesystem = fs.S3FileSystem(region=AWS_REGION)
+    if "target_qid" not in table.column_names:
+        raise ValueError("Missing target_qid column")
 
-    dataset_path = f"{BUCKET}/{WIKIPEDIA_INPUT_PREFIX}"
-
-    print(f"Reading Parquet dataset: s3://{dataset_path}")
-
-    dataset = ds.dataset(
-        dataset_path,
-        filesystem=s3_filesystem,
-        format="parquet",
+    source_valid = pc.match_substring_regex(
+        pc.fill_null(
+            table["source_qid"],
+            "",
+        ),
+        QID_PATTERN,
     )
 
-    required_columns = {"source_qid", "target_qid"}
-    available_columns = set(dataset.schema.names)
-
-    missing_columns = required_columns - available_columns
-
-    if missing_columns:
-        raise ValueError(
-            f"Missing required Parquet columns: {missing_columns}. "
-            f"Available columns: {dataset.schema.names}"
-        )
-
-    scanner = dataset.scanner(
-        columns=["source_qid", "target_qid"],
-        batch_size=SCAN_BATCH_SIZE,
-        use_threads=True,
+    target_valid = pc.match_substring_regex(
+        pc.fill_null(
+            table["target_qid"],
+            "",
+        ),
+        QID_PATTERN,
     )
 
-    stats = {
-        "total_rows": 0,
-        "valid_pair_mentions": 0,
-        "missing_source_qid": 0,
-        "missing_target_qid": 0,
-        "missing_both_qids": 0,
-        "invalid_source_qid": 0,
-        "invalid_target_qid": 0,
-        "unique_pairs": 0,
-    }
+    valid_mask = pc.and_(
+        source_valid,
+        target_valid,
+    )
 
-    pair_counts = Counter()
+    return table.filter(valid_mask)
 
-    print("Scanning Wikipedia candidates...")
 
-    for batch_number, batch in enumerate(scanner.to_batches(), start=1):
+# ============================================================
+# PROCESSING
+# ============================================================
 
-        source_values = batch.column("source_qid").to_pylist()
-        target_values = batch.column("target_qid").to_pylist()
+def process_input_file(
+    s3_key,
+    file_index,
+    conn,
+):
+    """
+    Process one Wikipedia Parquet file in batches.
 
-        for source_qid, target_qid in zip(
-            source_values,
-            target_values,
+    For every batch:
+      1. Read the original records.
+      2. Keep records with two valid QIDs.
+      3. Write filtered evidence records to S3.
+      4. Update candidate-pair counts in SQLite.
+
+    All original columns are preserved in Dataset B,
+    including paragraph_text.
+    """
+
+    logger.info(
+        "Processing file %d: %s",
+        file_index,
+        s3_key,
+    )
+
+    s3_path = f"{BUCKET}/{s3_key}"
+
+    with s3_filesystem.open_input_file(s3_path) as source:
+        parquet_file = pq.ParquetFile(source)
+
+        batch_index = 0
+        total_input_rows = 0
+        total_valid_rows = 0
+
+        for batch in parquet_file.iter_batches(
+            batch_size=BATCH_SIZE,
+            use_threads=True,
         ):
-            stats["total_rows"] += 1
 
-            source_valid = is_valid_qid(source_qid)
-            target_valid = is_valid_qid(target_qid)
+            total_input_rows += batch.num_rows
 
-            if not source_valid:
-                if source_qid is None or (
-                    isinstance(source_qid, str)
-                    and not source_qid.strip()
-                ):
-                    stats["missing_source_qid"] += 1
-                else:
-                    stats["invalid_source_qid"] += 1
+            table = pa.Table.from_batches([batch])
 
-            if not target_valid:
-                if target_qid is None or (
-                    isinstance(target_qid, str)
-                    and not target_qid.strip()
-                ):
-                    stats["missing_target_qid"] += 1
-                else:
-                    stats["invalid_target_qid"] += 1
+            # Keep only records with two valid QIDs.
+            evidence_table = filter_valid_qid_rows(table)
 
-            if not source_valid and not target_valid:
-                stats["missing_both_qids"] += 1
+            valid_count = evidence_table.num_rows
+
+            if valid_count == 0:
+                batch_index += 1
                 continue
 
-            if not source_valid or not target_valid:
-                continue
+            total_valid_rows += valid_count
 
-            source_qid = source_qid.strip()
-            target_qid = target_qid.strip()
+            # ------------------------------------------------
+            # A. Update candidate pairs
+            # ------------------------------------------------
 
-            pair_counts[(source_qid, target_qid)] += 1
-            stats["valid_pair_mentions"] += 1
+            sources = evidence_table["source_qid"].to_pylist()
+            targets = evidence_table["target_qid"].to_pylist()
 
-        # Periodically save aggregated counts to SQLite.
-        if len(pair_counts) >= SQLITE_BATCH_SIZE:
-            save_pair_counts(conn, pair_counts)
-            pair_counts.clear()
-
-        if batch_number % 10 == 0:
-            print(
-                f"Processed {stats['total_rows']:,} "
-                "Wikipedia hyperlink records..."
+            pair_counts = Counter(
+                zip(sources, targets)
             )
 
-    # Save the remaining pairs.
-    save_pair_counts(conn, pair_counts)
+            update_candidate_pairs(
+                conn,
+                pair_counts,
+            )
 
-    stats["unique_pairs"] = conn.execute(
-        "SELECT COUNT(*) FROM candidate_pairs"
-    ).fetchone()[0]
+            # ------------------------------------------------
+            # B. Save evidence records
+            # ------------------------------------------------
 
-    return stats
+            # The full original schema is retained here.
+            # This includes paragraph_text, sentence_text,
+            # anchor_text, offsets, revision_id, etc.
+
+            local_path = (
+                TEMP_DIR /
+                f"evidence-{file_index:06d}-{batch_index:06d}.parquet"
+            )
+
+            output_key = (
+                EVIDENCE_PREFIX +
+                f"part-{file_index:06d}-{batch_index:06d}.parquet"
+            )
+
+            try:
+                pq.write_table(
+                    evidence_table,
+                    local_path,
+                    compression="zstd",
+                )
+
+                upload_file(
+                    local_path,
+                    output_key,
+                )
+
+            finally:
+                cleanup_local_file(local_path)
+
+            batch_index += 1
+
+            if batch_index % 10 == 0:
+                logger.info(
+                    "File %d: processed %d batches, "
+                    "%d input rows, %d valid evidence records",
+                    file_index,
+                    batch_index,
+                    total_input_rows,
+                    total_valid_rows,
+                )
+
+        logger.info(
+            "Finished file %d: %d input rows, "
+            "%d valid evidence records",
+            file_index,
+            total_input_rows,
+            total_valid_rows,
+        )
+
+        return total_input_rows, total_valid_rows
 
 
-# ---------------------------------------------------------
-# Export unique pairs from SQLite to Parquet
-# ---------------------------------------------------------
+# ============================================================
+# EXPORT CANDIDATE PAIRS
+# ============================================================
 
-def export_pairs_to_parquet(
-    conn: sqlite3.Connection,
-    output_path: Path,
-) -> int:
+def export_candidate_pairs(conn):
     """
-    Export aggregated unique pairs from SQLite to Parquet.
-    Uses batches to avoid loading all pairs into RAM.
+    Export the SQLite candidate-pair table into
+    multiple Parquet files and upload them to S3.
     """
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    schema = pa.schema([
-        ("source_qid", pa.string()),
-        ("target_qid", pa.string()),
-        ("mention_count", pa.int64()),
-    ])
+    logger.info("Exporting candidate pairs...")
 
     cursor = conn.execute("""
         SELECT
@@ -267,114 +417,197 @@ def export_pairs_to_parquet(
         ORDER BY source_qid, target_qid
     """)
 
-    total_written = 0
+    part_index = 0
+    total_pairs = 0
 
-    with pq.ParquetWriter(
-        output_path,
-        schema=schema,
-        compression="zstd",
-    ) as writer:
+    while True:
+        rows = cursor.fetchmany(PAIR_EXPORT_BATCH_SIZE)
 
-        while True:
-            rows = cursor.fetchmany(OUTPUT_BATCH_SIZE)
+        if not rows:
+            break
 
-            if not rows:
-                break
+        table = pa.table({
+            "source_qid": [row[0] for row in rows],
+            "target_qid": [row[1] for row in rows],
+            "mention_count": [row[2] for row in rows],
+        })
 
-            table = pa.Table.from_pylist(
-                [
-                    {
-                        "source_qid": row[0],
-                        "target_qid": row[1],
-                        "mention_count": row[2],
-                    }
-                    for row in rows
-                ],
-                schema=schema,
+        local_path = (
+            TEMP_DIR /
+            f"candidate-pairs-{part_index:06d}.parquet"
+        )
+
+        output_key = (
+            CANDIDATE_PREFIX +
+            f"part-{part_index:06d}.parquet"
+        )
+
+        try:
+            pq.write_table(
+                table,
+                local_path,
+                compression="zstd",
             )
 
-            writer.write_table(table)
-            total_written += len(rows)
+            upload_file(
+                local_path,
+                output_key,
+            )
 
-    return total_written
+        finally:
+            cleanup_local_file(local_path)
 
+        total_pairs += len(rows)
 
-# ---------------------------------------------------------
-# Upload output to S3
-# ---------------------------------------------------------
+        logger.info(
+            "Exported candidate-pair part %d (%d pairs)",
+            part_index,
+            len(rows),
+        )
 
-def upload_output_to_s3(
-    local_path: Path,
-) -> str:
+        part_index += 1
 
-    s3 = boto3.client(
-        "s3",
-        region_name=AWS_REGION,
+    logger.info(
+        "Candidate-pair export completed: %d unique pairs",
+        total_pairs,
     )
 
-    output_key = OUTPUT_PREFIX + OUTPUT_FILENAME
-
-    print(f"Uploading to s3://{BUCKET}/{output_key}")
-
-    s3.upload_file(
-        str(local_path),
-        BUCKET,
-        output_key,
-    )
-
-    return output_key
+    return total_pairs
 
 
-# ---------------------------------------------------------
-# Main
-# ---------------------------------------------------------
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
 
-    print("=" * 60)
-    print("WIKIDATA CANDIDATE PAIR EXTRACTION")
-    print("=" * 60)
+    logger.info("Starting Wikipedia candidate extraction")
 
-    conn = create_sqlite_database(SQLITE_PATH)
+    logger.info("Input: s3://%s/%s", BUCKET, INPUT_PREFIX)
+    logger.info("Output: s3://%s/%s", BUCKET, OUTPUT_PREFIX)
 
-    try:
-        stats = extract_candidate_pairs(conn)
+    # --------------------------------------------------------
+    # 1. Find input Parquet files
+    # --------------------------------------------------------
 
-        print("\nExtraction statistics")
-        print("-" * 60)
+    input_files = list_parquet_files(INPUT_PREFIX)
 
-        for key, value in stats.items():
-            print(f"{key:30}: {value:,}")
-
-        print("\nExporting unique pairs to Parquet...")
-
-        written = export_pairs_to_parquet(
-            conn,
-            LOCAL_OUTPUT_PATH,
+    if not input_files:
+        raise RuntimeError(
+            f"No Parquet files found under {INPUT_PREFIX}"
         )
 
-        print(f"Unique pairs written: {written:,}")
+    logger.info(
+        "Found %d Wikipedia Parquet files",
+        len(input_files),
+    )
 
-        # Verify the local Parquet output.
-        parquet_file = pq.ParquetFile(LOCAL_OUTPUT_PATH)
+    # --------------------------------------------------------
+    # 2. Check output directories
+    # --------------------------------------------------------
 
-        if parquet_file.metadata.num_rows != written:
+    existing_candidate_files = list_parquet_files(
+        CANDIDATE_PREFIX
+    )
+
+    existing_evidence_files = list_parquet_files(
+        EVIDENCE_PREFIX
+    )
+
+    if existing_candidate_files or existing_evidence_files:
+
+        if not OVERWRITE_OUTPUT:
             raise RuntimeError(
-                "Parquet verification failed: row count mismatch."
+                "Output files already exist. "
+                "Set OVERWRITE_OUTPUT=True to replace them, "
+                "or choose a new output prefix."
             )
 
-        print("Local Parquet verification successful.")
+        delete_s3_prefix(CANDIDATE_PREFIX)
+        delete_s3_prefix(EVIDENCE_PREFIX)
 
-        output_key = upload_output_to_s3(LOCAL_OUTPUT_PATH)
+    # --------------------------------------------------------
+    # 3. Initialize SQLite
+    # --------------------------------------------------------
 
-        print("\nFinished successfully.")
-        print(f"S3 output: s3://{BUCKET}/{output_key}")
+    conn = initialize_database()
 
-        print(f"Local SQLite database: {SQLITE_PATH}")
-        print(f"Local Parquet file: {LOCAL_OUTPUT_PATH}")
+    # Remove temporary files left by previous interrupted runs.
+    for temp_file in TEMP_DIR.iterdir():
+        if temp_file.is_file():
+            cleanup_local_file(temp_file)
+
+    total_input_rows = 0
+    total_valid_rows = 0
+
+    try:
+
+        # ----------------------------------------------------
+        # 4. Process Wikipedia Parquet files
+        # ----------------------------------------------------
+
+        for file_index, s3_key in enumerate(input_files):
+
+            input_count, valid_count = process_input_file(
+                s3_key=s3_key,
+                file_index=file_index,
+                conn=conn,
+            )
+
+            total_input_rows += input_count
+            total_valid_rows += valid_count
+
+            logger.info(
+                "Overall progress: %d/%d files completed",
+                file_index + 1,
+                len(input_files),
+            )
+
+        # ----------------------------------------------------
+        # 5. Export unique candidate pairs
+        # ----------------------------------------------------
+
+        total_unique_pairs = export_candidate_pairs(conn)
+
+        # ----------------------------------------------------
+        # 6. Summary
+        # ----------------------------------------------------
+
+        logger.info("=" * 60)
+        logger.info("PROCESSING COMPLETED")
+        logger.info("=" * 60)
+
+        logger.info(
+            "Total input hyperlink records: %d",
+            total_input_rows,
+        )
+
+        logger.info(
+            "Valid evidence records: %d",
+            total_valid_rows,
+        )
+
+        logger.info(
+            "Unique directed candidate pairs: %d",
+            total_unique_pairs,
+        )
+
+        logger.info(
+            "Evidence output: s3://%s/%s",
+            BUCKET,
+            EVIDENCE_PREFIX,
+        )
+
+        logger.info(
+            "Candidate pairs output: s3://%s/%s",
+            BUCKET,
+            CANDIDATE_PREFIX,
+        )
 
     finally:
         conn.close()
+
+    logger.info("All processing finished successfully.")
 
 
 if __name__ == "__main__":
