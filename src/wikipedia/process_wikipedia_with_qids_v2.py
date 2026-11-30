@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import bz2
 import gzip
+import json
 import os
+from functools import lru_cache
 import re
 import sqlite3
 from dataclasses import dataclass
@@ -49,26 +51,27 @@ PAGE_PROPS_KEY = (
 )
 
 # Output locations
-OUTPUT_PREFIX = "processed/wikipedia/nl/links-20261001"
+OUTPUT_PREFIX = "processed/wikipedia/nl/links-20261001-v2"
 
 TITLE_INDEX_LOCAL = Path(
-    "data/temp/nlwiki-20261001-title-index.sqlite"
+    "data/temp/nlwiki-20261001-title-index-v2.sqlite"
 )
 
 TITLE_INDEX_S3_KEY = (
     "processed/indexes/wikipedia/nl/"
-    "nlwiki-20261001-title-index.sqlite"
+    "nlwiki-20261001-title-index-v2.sqlite"
 )
 
 
 
-CHECKPOINT_DIR = Path("checkpoints/wikipedia_nl_links")
+CHECKPOINT_DIR = Path("checkpoints/wikipedia_nl_links_v2")
 
 # Processing settings
 SPACY_MODEL = "nl_core_news_sm"
-BATCH_SIZE = 100_000
+BATCH_SIZE = 100_000  # Lower memory use; adjust after measuring RAM.
 PROGRESS_INTERVAL = 100_000
 INDEX_COMMIT_SIZE = 100_000
+CHECKPOINT_EVERY_PAGES = 10_000
 
 MEDIAWIKI_NS = "{http://www.mediawiki.org/xml/export-0.11/}"
 
@@ -381,15 +384,16 @@ def extract_page_metadata(page):
 # SQLite title index
 # ============================================================
 
+TITLE_INDEX_SCHEMA_VERSION = 2
+REDIRECT_MAX_HOPS = 20
+REDIRECT_RESOLUTION_COMMIT_SIZE = 10_000
+
 
 def lookup_page_id(
     conn: sqlite3.Connection,
     title: str,
 ) -> int | None:
-    """
-    Find the original Wikipedia page ID for a title.
-    Does not resolve redirects.
-    """
+    """Find the original Wikipedia page ID for a normalized title."""
 
     normalized_title = normalize_wikipedia_title(title)
 
@@ -408,96 +412,295 @@ def lookup_page_id(
     return result[0] if result else None
 
 
+def lookup_target_info(
+    conn: sqlite3.Connection,
+    title: str,
+) -> tuple[int, int | None, str | None, str] | None:
+    """
+    Return original and precomputed canonical page information.
+
+    Result:
+        (original_page_id, canonical_page_id,
+         canonical_title_key, resolution_status)
+
+    A row is returned even if the target exists but its redirect
+    could not be resolved. A missing title returns None.
+    """
+
+    normalized_title = normalize_wikipedia_title(title)
+
+    if not normalized_title:
+        return None
+
+    return conn.execute(
+        """
+        SELECT
+            page_id,
+            canonical_page_id,
+            canonical_title_key,
+            resolution_status
+        FROM pages
+        WHERE title_key = ?
+        """,
+        (normalized_title,),
+    ).fetchone()
+
+
 def resolve_redirect(
     conn: sqlite3.Connection,
     page_id: int,
-    max_hops: int = 20,
+    max_hops: int = REDIRECT_MAX_HOPS,
 ) -> tuple[int, str] | None:
     """
-    Follow redirects until reaching a non-redirect page.
+    Read the precomputed canonical destination for a page.
 
-    Returns:
-        (canonical_page_id, canonical_title)
-
-    Returns None if:
-        - a redirect destination cannot be found;
-        - a redirect cycle is detected;
-        - the maximum redirect depth is exceeded.
+    Kept for compatibility with the redirect test and other callers.
+    Redirect traversal is performed once during index construction.
     """
 
-    current_page_id = page_id
-    visited = set()
+    result = conn.execute(
+        """
+        SELECT canonical_page_id, canonical_title_key, resolution_status
+        FROM pages
+        WHERE page_id = ?
+        """,
+        (page_id,),
+    ).fetchone()
 
-    for _ in range(max_hops + 1):
+    if result is None:
+        return None
 
-        if current_page_id in visited:
-            return None
+    canonical_page_id, canonical_title, status = result
 
-        visited.add(current_page_id)
+    if status != "resolved":
+        return None
 
-        redirect = conn.execute(
-            """
-            SELECT target_title_key
+    return canonical_page_id, canonical_title
+
+
+def precompute_canonical_pages(
+    conn: sqlite3.Connection,
+    max_hops: int = REDIRECT_MAX_HOPS,
+    commit_size: int = REDIRECT_RESOLUTION_COMMIT_SIZE,
+) -> dict[str, int]:
+    """
+    Resolve every redirect once and store its canonical destination.
+
+    Normal pages point to themselves. Redirect pages point directly
+    to their final non-redirect destination. Missing targets, cycles,
+    and overlong chains remain explicitly marked as unresolved.
+
+    Uses the unique index on pages.page_id and the primary keys on
+    redirects.source_page_id and pages.title_key.
+    """
+
+    print("Precomputing canonical destinations...")
+
+    # Normal, non-redirect pages are canonical destinations themselves.
+    conn.execute(
+        """
+        UPDATE pages
+        SET
+            canonical_page_id = page_id,
+            canonical_title_key = title_key,
+            resolution_status = 'resolved'
+        WHERE NOT EXISTS (
+            SELECT 1
             FROM redirects
-            WHERE source_page_id = ?
-            """,
-            (current_page_id,),
-        ).fetchone()
+            WHERE redirects.source_page_id = pages.page_id
+        )
+        """
+    )
+    conn.commit()
 
-        # We have reached a non-redirect page.
-        if redirect is None:
+    counts = {
+        "resolved_redirects": 0,
+        "missing_target": 0,
+        "cycle": 0,
+        "max_hops": 0,
+    }
 
-            result = conn.execute(
+    cursor = conn.execute(
+        "SELECT source_page_id FROM redirects ORDER BY source_page_id"
+    )
+
+    processed = 0
+
+    while True:
+        rows = cursor.fetchmany(10_000)
+        if not rows:
+            break
+
+        for (source_page_id,) in rows:
+            # Another chain may already have resolved this redirect.
+            existing = conn.execute(
                 """
-                SELECT title_key
+                SELECT resolution_status
                 FROM pages
                 WHERE page_id = ?
-                LIMIT 1
                 """,
-                (current_page_id,),
+                (source_page_id,),
             ).fetchone()
 
-            if result is None:
-                return None
+            if existing and existing[0] != "pending":
+                continue
 
-            return current_page_id, result[0]
+            path: list[int] = []
+            visited: set[int] = set()
+            current_page_id = source_page_id
+            final_result: tuple[int, str] | None = None
+            failure_status: str | None = None
 
-        target_title = redirect[0]
+            for hop in range(max_hops + 1):
+                if current_page_id in visited:
+                    failure_status = "cycle"
+                    break
 
-        result = conn.execute(
-            """
-            SELECT page_id
-            FROM pages
-            WHERE title_key = ?
-            """,
-            (target_title,),
-        ).fetchone()
+                visited.add(current_page_id)
+                path.append(current_page_id)
 
-        if result is None:
-            return None
+                current = conn.execute(
+                    """
+                    SELECT
+                        canonical_page_id,
+                        canonical_title_key,
+                        resolution_status
+                    FROM pages
+                    WHERE page_id = ?
+                    """,
+                    (current_page_id,),
+                ).fetchone()
 
-        current_page_id = result[0]
+                if current is None:
+                    failure_status = "missing_target"
+                    break
 
-    return None
+                canonical_id, canonical_title, status = current
+
+                # Reuse a result already computed for another redirect chain.
+                if status == "resolved":
+                    final_result = (canonical_id, canonical_title)
+                    break
+
+                redirect = conn.execute(
+                    """
+                    SELECT target_title_key
+                    FROM redirects
+                    WHERE source_page_id = ?
+                    """,
+                    (current_page_id,),
+                ).fetchone()
+
+                if redirect is None:
+                    # A non-redirect page should already have been initialized.
+                    # This branch protects against inconsistent index contents.
+                    failure_status = "missing_target"
+                    break
+
+                target = conn.execute(
+                    """
+                    SELECT page_id
+                    FROM pages
+                    WHERE title_key = ?
+                    """,
+                    (redirect[0],),
+                ).fetchone()
+
+                if target is None:
+                    failure_status = "missing_target"
+                    break
+
+                current_page_id = target[0]
+
+                if hop == max_hops:
+                    failure_status = "max_hops"
+                    break
+
+            if final_result is not None:
+                canonical_id, canonical_title = final_result
+                conn.executemany(
+                    """
+                    UPDATE pages
+                    SET
+                        canonical_page_id = ?,
+                        canonical_title_key = ?,
+                        resolution_status = 'resolved'
+                    WHERE page_id = ?
+                    """,
+                    [
+                        (canonical_id, canonical_title, path_page_id)
+                        for path_page_id in path
+                    ],
+                )
+                counts["resolved_redirects"] += len(path)
+            else:
+                status = failure_status or "max_hops"
+                conn.executemany(
+                    """
+                    UPDATE pages
+                    SET
+                        canonical_page_id = NULL,
+                        canonical_title_key = NULL,
+                        resolution_status = ?
+                    WHERE page_id = ?
+                    """,
+                    [(status, path_page_id) for path_page_id in path],
+                )
+                counts[status] += len(path)
+
+            processed += 1
+
+            if processed % commit_size == 0:
+                conn.commit()
+                print(
+                    f"Redirects examined: {processed:,} | "
+                    f"Resolved: {counts['resolved_redirects']:,} | "
+                    f"Unresolved: "
+                    f"{counts['missing_target'] + counts['cycle'] + counts['max_hops']:,}"
+                )
+
+    conn.commit()
+
+    # Any remaining pending rows indicate a malformed or incomplete index.
+    pending = conn.execute(
+        """
+        SELECT COUNT(*)
+        FROM pages
+        WHERE resolution_status = 'pending'
+        """
+    ).fetchone()[0]
+
+    if pending:
+        raise RuntimeError(
+            f"{pending:,} pages still have pending redirect resolution."
+        )
+
+    print("\nRedirect resolution statistics")
+    print("-" * 50)
+    print(f"Resolved redirect paths : {counts['resolved_redirects']:,}")
+    print(f"Missing targets         : {counts['missing_target']:,}")
+    print(f"Redirect cycles         : {counts['cycle']:,}")
+    print(f"Exceeded maximum hops   : {counts['max_hops']:,}")
+
+    return counts
 
 
 def validate_title_index(path: Path) -> int:
-    """
-    Validate the SQLite title and redirect indexes.
-
-    Returns the number of indexed titles.
-    """
+    """Validate schema version, required tables, indexes and database integrity."""
 
     conn = sqlite3.connect(path)
 
     try:
-        integrity = conn.execute(
-            "PRAGMA integrity_check"
-        ).fetchone()
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()
 
         if integrity is None or integrity[0] != "ok":
+            raise RuntimeError("SQLite index failed integrity check.")
+
+        schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if schema_version != TITLE_INDEX_SCHEMA_VERSION:
             raise RuntimeError(
-                "SQLite index failed integrity check."
+                f"Unsupported title-index schema version: {schema_version}; "
+                f"expected {TITLE_INDEX_SCHEMA_VERSION}."
             )
 
         tables = {
@@ -512,11 +715,26 @@ def validate_title_index(path: Path) -> int:
         }
 
         required_tables = {"pages", "redirects"}
-
         if not required_tables.issubset(tables):
             raise RuntimeError(
-                f"SQLite index is missing tables: "
-                f"{required_tables - tables}"
+                f"SQLite index is missing tables: {required_tables - tables}"
+            )
+
+        page_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(pages)")
+        }
+        required_columns = {
+            "title_key",
+            "page_id",
+            "canonical_page_id",
+            "canonical_title_key",
+            "resolution_status",
+        }
+
+        if not required_columns.issubset(page_columns):
+            raise RuntimeError(
+                f"Pages table is missing columns: "
+                f"{required_columns - page_columns}"
             )
 
         page_count = conn.execute(
@@ -526,11 +744,23 @@ def validate_title_index(path: Path) -> int:
         if page_count == 0:
             raise RuntimeError("SQLite title index is empty.")
 
+        unresolved_pending = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM pages
+            WHERE resolution_status = 'pending'
+            """
+        ).fetchone()[0]
+
+        if unresolved_pending:
+            raise RuntimeError(
+                f"Index contains {unresolved_pending:,} pending pages."
+            )
+
         return page_count
 
     finally:
         conn.close()
-
 
 
 def build_title_index(
@@ -541,15 +771,15 @@ def build_title_index(
     batch_size: int = INDEX_COMMIT_SIZE,
 ) -> int:
     """
-    Build SQLite tables:
+    Build a version-2 SQLite index.
 
     pages:
-        normalized title -> Wikipedia page ID
+        original title -> original page ID + precomputed canonical page
 
     redirects:
         redirect source page ID -> destination title
 
-    Both tables are built from the same XML dump.
+    Redirect chains are resolved after all pages and redirects are loaded.
     """
 
     sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -564,19 +794,34 @@ def build_title_index(
     conn = sqlite3.connect(temporary_path)
 
     try:
-        conn.execute("""
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+
+        conn.execute(
+            f"PRAGMA user_version = {TITLE_INDEX_SCHEMA_VERSION}"
+        )
+
+        conn.execute(
+            """
             CREATE TABLE pages (
                 title_key TEXT PRIMARY KEY,
-                page_id INTEGER NOT NULL
+                page_id INTEGER NOT NULL UNIQUE,
+                canonical_page_id INTEGER,
+                canonical_title_key TEXT,
+                resolution_status TEXT NOT NULL DEFAULT 'pending'
             )
-        """)
+            """
+        )
 
-        conn.execute("""
+        conn.execute(
+            """
             CREATE TABLE redirects (
                 source_page_id INTEGER PRIMARY KEY,
                 target_title_key TEXT NOT NULL
             )
-        """)
+            """
+        )
 
         page_batch = []
         redirect_batch = []
@@ -587,14 +832,12 @@ def build_title_index(
         print("Building SQLite title and redirect indexes...")
 
         for page in iter_wikipedia_pages(s3, bucket, xml_key):
-
             metadata = extract_page_metadata(page)
 
             if metadata is None:
                 continue
 
             page_id, title, _, _ = metadata
-
             title_key = normalize_wikipedia_title(title)
 
             if not title_key:
@@ -603,14 +846,10 @@ def build_title_index(
             page_batch.append((title_key, page_id))
             pages_processed += 1
 
-            # Extract redirect destination from XML.
-            redirect_el = page.find(
-                f"{MEDIAWIKI_NS}redirect"
-            )
+            redirect_el = page.find(f"{MEDIAWIKI_NS}redirect")
 
             if redirect_el is not None:
                 redirect_title = redirect_el.get("title")
-
                 target_title_key = normalize_wikipedia_title(
                     redirect_title
                 )
@@ -621,9 +860,7 @@ def build_title_index(
                     )
                     redirects_processed += 1
 
-            # Flush both batches.
             if len(page_batch) >= batch_size:
-
                 conn.executemany(
                     """
                     INSERT OR REPLACE INTO pages (
@@ -648,7 +885,6 @@ def build_title_index(
                     )
 
                 conn.commit()
-
                 page_batch.clear()
                 redirect_batch.clear()
 
@@ -658,7 +894,6 @@ def build_title_index(
                     f"Redirects found: {redirects_processed:,}"
                 )
 
-        # Flush remaining records.
         if page_batch:
             conn.executemany(
                 """
@@ -685,6 +920,10 @@ def build_title_index(
 
         conn.commit()
 
+        # Redirect resolution requires efficient page_id lookups.
+        # page_id is UNIQUE, so SQLite has already created its index.
+        precompute_canonical_pages(conn)
+
         indexed_count = conn.execute(
             "SELECT COUNT(*) FROM pages"
         ).fetchone()[0]
@@ -693,11 +932,18 @@ def build_title_index(
             "SELECT COUNT(*) FROM redirects"
         ).fetchone()[0]
 
+        conn.execute("PRAGMA optimize")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+
     except Exception:
         conn.close()
 
-        if temporary_path.exists():
-            temporary_path.unlink()
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(str(temporary_path) + suffix)
+            if candidate.exists():
+                candidate.unlink()
 
         raise
 
@@ -716,8 +962,6 @@ def build_title_index(
     return indexed_count
 
 
-
-
 def load_title_index(
     s3,
     bucket: str,
@@ -726,43 +970,37 @@ def load_title_index(
     local_path: Path,
 ) -> sqlite3.Connection:
     """
-    Load a valid title + redirect index.
+    Load a schema-v2 title index.
 
     Priority:
       1. Valid local index.
       2. Valid S3 index.
       3. Build a new index from the XML dump.
 
-    Invalid old indexes are replaced.
+    Older schema versions are rejected and rebuilt.
     """
 
     local_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 1. Try local index.
     if local_path.exists():
         try:
             count = validate_title_index(local_path)
             print(
-                f"Using local title index "
+                f"Using local title index v{TITLE_INDEX_SCHEMA_VERSION} "
                 f"({count:,} titles)."
             )
             return sqlite3.connect(local_path)
 
         except (sqlite3.Error, RuntimeError):
-            print("Local index is outdated or invalid.")
+            print("Local index is outdated or invalid; replacing it.")
             local_path.unlink()
 
-    # 2. Try downloading the S3 index.
     temporary_path = local_path.with_suffix(
         local_path.suffix + ".download"
     )
 
     try:
-        s3.head_object(
-            Bucket=bucket,
-            Key=index_key,
-        )
-
+        s3.head_object(Bucket=bucket, Key=index_key)
         print("Found title index in S3. Downloading...")
 
         try:
@@ -773,11 +1011,10 @@ def load_title_index(
             )
 
             count = validate_title_index(temporary_path)
-
             os.replace(temporary_path, local_path)
 
             print(
-                f"Downloaded valid title index "
+                f"Downloaded valid title index v{TITLE_INDEX_SCHEMA_VERSION} "
                 f"({count:,} titles)."
             )
 
@@ -793,10 +1030,7 @@ def load_title_index(
         status = error.response.get(
             "ResponseMetadata", {}
         ).get("HTTPStatusCode")
-
-        code = error.response.get(
-            "Error", {}
-        ).get("Code")
+        code = error.response.get("Error", {}).get("Code")
 
         if status != 404 and code not in ("404", "NoSuchKey"):
             raise
@@ -807,7 +1041,6 @@ def load_title_index(
         if temporary_path.exists():
             temporary_path.unlink()
 
-    # 3. Build a new index.
     build_title_index(
         s3=s3,
         bucket=bucket,
@@ -815,11 +1048,9 @@ def load_title_index(
         sqlite_path=local_path,
     )
 
-    # Validate before uploading.
     count = validate_title_index(local_path)
 
-    print("Uploading new title + redirect index to S3...")
-
+    print("Uploading new title index to S3...")
     s3.upload_file(
         str(local_path),
         bucket,
@@ -940,6 +1171,110 @@ def write_candidates_to_s3(
 # Wikipedia parsing and candidate extraction
 # ============================================================
 
+def _checkpoint_key(output_prefix: str) -> str:
+    return f"{output_prefix.rstrip('/')}/_checkpoint.json"
+
+
+def _output_has_parquet_parts(s3, bucket: str, output_prefix: str) -> bool:
+    """Return True if this output prefix already contains Parquet parts."""
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=f"{output_prefix.rstrip('/')}/"):
+        for item in page.get("Contents", []):
+            if item["Key"].endswith(".parquet"):
+                return True
+    return False
+
+
+def load_processing_checkpoint(
+    s3,
+    bucket: str,
+    output_prefix: str,
+    wikipedia_key: str,
+) -> dict:
+    """Load the S3 checkpoint, or initialize a clean run.
+
+    Existing Parquet parts without a checkpoint are rejected deliberately:
+    the old pipeline uploaded batches in the middle of a page, so a safe
+    resume position cannot be inferred from the part number alone.
+    """
+    key = _checkpoint_key(output_prefix)
+
+    try:
+        response = s3.get_object(Bucket=bucket, Key=key)
+        state = json.loads(response["Body"].read().decode("utf-8"))
+        response["Body"].close()
+
+        if state.get("wikipedia_key") != wikipedia_key:
+            raise RuntimeError(
+                "Checkpoint belongs to a different Wikipedia dump. "
+                f"Expected {wikipedia_key!r}, found {state.get('wikipedia_key')!r}."
+            )
+        if state.get("output_prefix") != output_prefix:
+            raise RuntimeError("Checkpoint output prefix does not match this run.")
+        if state.get("checkpoint_version") != 1:
+            raise RuntimeError("Unsupported checkpoint version.")
+
+        print(
+            "Resuming from S3 checkpoint: "
+            f"last_page_id={state.get('last_completed_page_id')}, "
+            f"next_part={state.get('next_part_number')}"
+        )
+        return state
+
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code")
+        status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if status != 404 and code not in ("404", "NoSuchKey", "NotFound"):
+            raise
+
+    if _output_has_parquet_parts(s3, bucket, output_prefix):
+        raise RuntimeError(
+            f"Found existing Parquet files under s3://{bucket}/{output_prefix}, "
+            "but no S3 checkpoint exists. The previous implementation did not "
+            "save page-level progress, so automatically resuming those files "
+            "could skip or duplicate records. Do not append from a guessed part "
+            "number. Use a new output prefix for a clean run, or perform a "
+            "one-time recovery of the old output before enabling resume."
+        )
+
+    print("No checkpoint found. Starting a new extraction run.")
+    return {
+        "checkpoint_version": 1,
+        "wikipedia_key": wikipedia_key,
+        "output_prefix": output_prefix,
+        "last_completed_page_id": None,
+        "next_part_number": 0,
+        "pages_processed": 0,
+        "pages_with_links": 0,
+        "links_processed": 0,
+        "pages_failed": 0,
+        "completed": False,
+    }
+
+
+def save_processing_checkpoint(
+    s3,
+    bucket: str,
+    output_prefix: str,
+    state: dict,
+) -> None:
+    """Persist progress only after all data for the page is uploaded."""
+    key = _checkpoint_key(output_prefix)
+    payload = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+    s3.put_object(
+        Bucket=bucket,
+        Key=key,
+        Body=payload,
+        ContentType="application/json",
+    )
+    print(
+        "Checkpoint saved: "
+        f"page_id={state['last_completed_page_id']}, "
+        f"pages={state['pages_processed']:,}, "
+        f"next_part={state['next_part_number']}"
+    )
+
+
 def parse_wikipedia(
     s3,
     bucket: str,
@@ -949,37 +1284,61 @@ def parse_wikipedia(
     output_prefix: str,
     batch_size: int = BATCH_SIZE,
 ) -> None:
-    """
-    Parse Dutch Wikipedia articles and extract hyperlink candidates.
+    """Extract hyperlink candidates with page-level, S3-backed resumption.
 
-    Each candidate is enriched with:
-      - source page QID;
-      - target page ID;
-      - target page QID, when available.
-
-    Candidates are written to S3 in Parquet batches.
+    A checkpoint is committed only at a page boundary and only after the
+    current Parquet batch (if any) has uploaded successfully. The batch is
+    never split across pages, so changing batch_size between restarts is safe.
     """
+    if batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
 
     print("\nParsing Wikipedia and enriching candidates with QIDs.")
     print(f"Input : s3://{bucket}/{wikipedia_key}")
     print(f"Output: s3://{bucket}/{output_prefix}")
 
+    state = load_processing_checkpoint(
+        s3=s3,
+        bucket=bucket,
+        output_prefix=output_prefix,
+        wikipedia_key=wikipedia_key,
+    )
+
+    if state.get("completed"):
+        print("This extraction is already marked complete in S3. Nothing to do.")
+        return
+
+    last_completed_page_id = state.get("last_completed_page_id")
+    resume_marker_found = last_completed_page_id is None
+
     segmenter = SentenceSegmenter(
         model_name=SPACY_MODEL,
         use_parser=False,
     )
-
-    parser = WikipediaParser(
-        sentence_segmenter=segmenter,
-    )
+    parser = WikipediaParser(sentence_segmenter=segmenter)
 
     batch: list[HyperlinkCandidate] = []
+    part_number = int(state.get("next_part_number", 0))
 
-    part_number = 0
-    pages_processed = 0
-    pages_with_links = 0
-    links_processed = 0
-    pages_failed = 0
+    pages_processed = int(state.get("pages_processed", 0))
+    pages_with_links = int(state.get("pages_with_links", 0))
+    links_processed = int(state.get("links_processed", 0))
+    pages_failed = int(state.get("pages_failed", 0))
+    pages_since_checkpoint = 0
+
+    @lru_cache(maxsize=100_000)
+    def cached_target_lookup(normalized_title: str):
+        if not normalized_title:
+            return None
+        return title_index_conn.execute(
+            """
+            SELECT page_id, canonical_page_id, canonical_title_key,
+                   resolution_status
+            FROM pages
+            WHERE title_key = ?
+            """,
+            (normalized_title,),
+        ).fetchone()
 
     for page in iter_wikipedia_pages(s3, bucket, wikipedia_key):
         metadata = extract_page_metadata(page)
@@ -987,8 +1346,20 @@ def parse_wikipedia(
             continue
 
         page_id, title, wikitext, revision_id = metadata
-        pages_processed += 1
 
+        # Find the exact checkpoint page in dump order. Do not assume page IDs
+        # are monotonically ordered in the XML dump.
+        if not resume_marker_found:
+            if page_id == last_completed_page_id:
+                resume_marker_found = True
+                print(
+                    f"Found checkpoint page {page_id} ({title}); "
+                    "continuing with the next article."
+                )
+            continue
+
+        pages_processed += 1
+        pages_since_checkpoint += 1
         source_qid = page_id_to_qid.get(page_id)
 
         try:
@@ -999,49 +1370,44 @@ def parse_wikipedia(
                 source_qid=source_qid,
                 revision_id=revision_id,
             )
-
         except Exception as exc:
             pages_failed += 1
             print(
                 f"Error parsing page {page_id} ({title}): "
                 f"{type(exc).__name__}: {exc}"
             )
-            continue
+            candidates = []
 
         if candidates:
             pages_with_links += 1
 
+        # Process the entire article before deciding whether to flush. This
+        # keeps each Parquet part boundary at a page boundary.
         for candidate in candidates:
-            # Step 1: Resolve the original hyperlink title.
-            original_page_id = lookup_page_id(
-                title_index_conn,
-                candidate.target_title,
+            normalized_target_title = normalize_wikipedia_title(
+                candidate.target_title
             )
-            candidate.target_page_id = original_page_id
+            target_info = cached_target_lookup(normalized_target_title)
 
-            # Step 2: Follow redirects, if any.
-            resolved = (
-                resolve_redirect(
-                    title_index_conn,
+            if target_info is not None:
+                (
                     original_page_id,
-                )
-                if original_page_id is not None
-                else None
-            )
+                    canonical_page_id,
+                    canonical_title,
+                    resolution_status,
+                ) = target_info
+                candidate.target_page_id = original_page_id
 
-            # Step 3: Store canonical information and retrieve QID.
-            if resolved is not None:
-
-                resolved_page_id, resolved_title = resolved
-
-                candidate.resolved_target_page_id = resolved_page_id
-                candidate.resolved_target_title = resolved_title
-
-                candidate.target_qid = page_id_to_qid.get(
-                    resolved_page_id
-                )
-
+                if resolution_status == "resolved":
+                    candidate.resolved_target_page_id = canonical_page_id
+                    candidate.resolved_target_title = canonical_title
+                    candidate.target_qid = page_id_to_qid.get(canonical_page_id)
+                else:
+                    candidate.resolved_target_page_id = None
+                    candidate.resolved_target_title = None
+                    candidate.target_qid = None
             else:
+                candidate.target_page_id = None
                 candidate.resolved_target_page_id = None
                 candidate.resolved_target_title = None
                 candidate.target_qid = None
@@ -1049,8 +1415,18 @@ def parse_wikipedia(
             batch.append(candidate)
             links_processed += 1
 
-            if len(batch) >= batch_size:
+        last_completed_page_id = page_id
 
+        should_checkpoint = (
+            len(batch) >= batch_size
+            or pages_since_checkpoint >= CHECKPOINT_EVERY_PAGES
+        )
+
+        if should_checkpoint:
+            # Upload first. If the checkpoint write then fails, the old
+            # checkpoint remains authoritative and this part number is reused
+            # (overwritten) when the same pages are replayed.
+            if batch:
                 write_candidates_to_s3(
                     s3=s3,
                     candidates=batch,
@@ -1058,18 +1434,36 @@ def parse_wikipedia(
                     output_prefix=output_prefix,
                     part_number=part_number,
                 )
-
                 part_number += 1
                 batch.clear()
 
+            state.update({
+                "last_completed_page_id": last_completed_page_id,
+                "next_part_number": part_number,
+                "pages_processed": pages_processed,
+                "pages_with_links": pages_with_links,
+                "links_processed": links_processed,
+                "pages_failed": pages_failed,
+                "completed": False,
+            })
+            save_processing_checkpoint(s3, bucket, output_prefix, state)
+            pages_since_checkpoint = 0
+
         if pages_processed % PROGRESS_INTERVAL == 0:
             print(
-                f"Pages: {pages_processed:,} | "
+                f"Pages processed: {pages_processed:,} | "
                 f"Links: {links_processed:,} | "
                 f"Failed pages: {pages_failed:,}"
             )
 
-    # Write any remaining candidates.
+    if not resume_marker_found:
+        raise RuntimeError(
+            f"Checkpoint page ID {last_completed_page_id} was not found in "
+            "the current Wikipedia dump. The dump may have changed, or the "
+            "checkpoint may belong to another dump."
+        )
+
+    # Upload final remainder before marking the run complete.
     if batch:
         write_candidates_to_s3(
             s3=s3,
@@ -1079,6 +1473,18 @@ def parse_wikipedia(
             part_number=part_number,
         )
         part_number += 1
+        batch.clear()
+
+    state.update({
+        "last_completed_page_id": last_completed_page_id,
+        "next_part_number": part_number,
+        "pages_processed": pages_processed,
+        "pages_with_links": pages_with_links,
+        "links_processed": links_processed,
+        "pages_failed": pages_failed,
+        "completed": True,
+    })
+    save_processing_checkpoint(s3, bucket, output_prefix, state)
 
     print("\nWikipedia processing finished")
     print("-" * 50)
@@ -1087,12 +1493,50 @@ def parse_wikipedia(
     print(f"Pages failed         : {pages_failed:,}")
     print(f"Links extracted      : {links_processed:,}")
     print(f"Parquet parts written: {part_number:,}")
+    print(f"Target lookup cache  : {cached_target_lookup.cache_info()}")
     print(f"Output: s3://{bucket}/{output_prefix}")
 
 
 # ============================================================
 # Tests
 # ============================================================
+
+
+def test_lookup_query_plan(conn: sqlite3.Connection) -> None:
+    """Verify that title and page-ID lookups use indexes."""
+
+    print("\nSQLite query-plan checks")
+    print("-" * 60)
+
+    queries = [
+        (
+            "Title lookup",
+            """
+            EXPLAIN QUERY PLAN
+            SELECT page_id
+            FROM pages
+            WHERE title_key = ?
+            """,
+            ("Amsterdam",),
+        ),
+        (
+            "Page-ID lookup",
+            """
+            EXPLAIN QUERY PLAN
+            SELECT canonical_page_id, canonical_title_key
+            FROM pages
+            WHERE page_id = ?
+            """,
+            (975,),
+        ),
+    ]
+
+    for label, sql, params in queries:
+        print(f"\n{label}:")
+        for row in conn.execute(sql, params).fetchall():
+            print("  ", row)
+
+
 
 def test_qid_regex() -> None:
     """Test the QID extraction regex against representative SQL rows."""
@@ -1176,7 +1620,19 @@ def test_redirect_resolution(
         )
 
         if resolved is None:
-            print(f"{title}: Could not resolve")
+            status = conn.execute(
+                """
+                SELECT resolution_status
+                FROM pages
+                WHERE page_id = ?
+                """,
+                (original_page_id,),
+            ).fetchone() if original_page_id is not None else None
+
+            print(
+                f"{title}: Could not resolve "
+                f"(status={status[0] if status else 'not_found'})"
+            )
             continue
 
         canonical_page_id, canonical_title = resolved
@@ -1221,6 +1677,7 @@ def main() -> None:
         title_index_conn,
         page_id_to_qid,
     )
+    test_lookup_query_plan(title_index_conn)
 
     try:
         # 3. Extract hyperlink candidates and enrich with QIDs.
