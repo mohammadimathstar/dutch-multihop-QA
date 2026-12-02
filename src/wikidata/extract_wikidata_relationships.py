@@ -1,252 +1,17 @@
+"""Extract all Wikidata entity-to-entity statements matching directed Wikipedia candidate pairs."""
+from __future__ import annotations
 
 import bz2
 import json
-import logging
 import sqlite3
-from collections import defaultdict
+import sys
 from pathlib import Path
 
-import boto3
 import ijson
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.dataset as ds
-import pyarrow.parquet as pq
-import pyarrow.fs as pafs
-from decimal import Decimal
 
+from .wikidata_pipeline_common import *
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
-BUCKET = "dump-download-wikimedia-bucket"
-AWS_REGION = "eu-central-1"
-
-# Full Wikidata dump
-WIKIDATA_KEY = "raw/wikidata/latest-all.json.bz2"
-
-# Wikipedia-derived candidate pairs
-CANDIDATE_PREFIX = (
-    "processed/wikidata/nl/"
-    "wikipedia-candidates-20261001/candidate-pairs/"
-)
-
-# Output
-OUTPUT_PREFIX = (
-    "processed/wikidata/nl/"
-    "wikidata-relationships-20261001/"
-)
-
-STAGING_PREFIX = OUTPUT_PREFIX + "staging/"
-RELATIONSHIP_PREFIX = OUTPUT_PREFIX + "relationships/"
-CHECKPOINT_KEY = OUTPUT_PREFIX + "_checkpoint.json"
-
-# Local storage
-LOCAL_DIR = Path("data/temp/wikidata")
-SQLITE_PATH = LOCAL_DIR / "relationship-extraction.sqlite"
-TEMP_DIR = LOCAL_DIR / "temp"
-
-# Processing parameters
-CANDIDATE_BATCH_SIZE = 100_000
-OUTPUT_BATCH_SIZE = 10_000
-ENTITY_CHECKPOINT_INTERVAL = 50_000
-LABEL_COMMIT_INTERVAL = 10_000
-
-# S3 streaming
-S3_READ_CHUNK_SIZE = 8 * 1024 * 1024
-
-# Start from scratch only when explicitly requested.
-# If False, an existing checkpoint will be used.
-RESET_RUN = False
-
-
-# ============================================================
-# LOGGING
-# ============================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-
-logger = logging.getLogger(__name__)
-
-
-# ============================================================
-# AWS
-# ============================================================
-
-s3 = boto3.client(
-    "s3",
-    region_name=AWS_REGION,
-)
-
-s3fs = pafs.S3FileSystem(
-    region=AWS_REGION,
-)
-
-
-# ============================================================
-# LOCAL STORAGE
-# ============================================================
-
-def prepare_local_storage():
-    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
-    TEMP_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def cleanup_file(path):
-    try:
-        if path.exists():
-            path.unlink()
-    except OSError as exc:
-        logger.warning(
-            "Could not delete temporary file %s: %s",
-            path,
-            exc,
-        )
-
-
-def cleanup_database_files():
-    for path in LOCAL_DIR.glob(
-        SQLITE_PATH.name + "*"
-    ):
-        cleanup_file(path)
-
-
-def cleanup_temp_directory():
-    for path in TEMP_DIR.iterdir():
-        if path.is_file():
-            cleanup_file(path)
-
-
-# ============================================================
-# S3 UTILITIES
-# ============================================================
-
-def list_s3_parquet_files(prefix):
-    paginator = s3.get_paginator("list_objects_v2")
-
-    result = []
-
-    for page in paginator.paginate(
-        Bucket=BUCKET,
-        Prefix=prefix,
-    ):
-        for obj in page.get("Contents", []):
-            key = obj["Key"]
-
-            if key.endswith(".parquet"):
-                result.append(key)
-
-    return sorted(result)
-
-
-def delete_s3_prefix(prefix):
-    paginator = s3.get_paginator("list_objects_v2")
-
-    for page in paginator.paginate(
-        Bucket=BUCKET,
-        Prefix=prefix,
-    ):
-        objects = [
-            {"Key": obj["Key"]}
-            for obj in page.get("Contents", [])
-        ]
-
-        if objects:
-            s3.delete_objects(
-                Bucket=BUCKET,
-                Delete={"Objects": objects},
-            )
-
-
-def upload_file(local_path, key):
-    s3.upload_file(
-        str(local_path),
-        BUCKET,
-        key,
-    )
-
-
-def save_checkpoint(data):
-    s3.put_object(
-        Bucket=BUCKET,
-        Key=CHECKPOINT_KEY,
-        Body=json.dumps(data).encode("utf-8"),
-        ContentType="application/json",
-    )
-
-
-def load_checkpoint():
-    try:
-        response = s3.get_object(
-            Bucket=BUCKET,
-            Key=CHECKPOINT_KEY,
-        )
-
-        return json.loads(
-            response["Body"].read().decode("utf-8")
-        )
-
-    except s3.exceptions.NoSuchKey:
-        return None
-
-    except Exception as exc:
-        # Some S3-compatible responses expose a missing key
-        # through a generic ClientError.
-        if getattr(exc, "response", {}).get(
-            "Error", {}
-        ).get("Code") in ("NoSuchKey", "404"):
-            return None
-
-        raise
-
-
-def open_wikidata_stream():
-    """
-    Open the compressed Wikidata dump directly from S3.
-
-    The entire dump is never downloaded to local storage.
-    """
-
-    response = s3.get_object(
-        Bucket=BUCKET,
-        Key=WIKIDATA_KEY,
-    )
-
-    compressed_stream = response["Body"]
-
-    decompressed_stream = bz2.BZ2File(
-        compressed_stream,
-        mode="rb",
-    )
-
-    return compressed_stream, decompressed_stream
-
-
-# ============================================================
-# SQLITE DATABASE
-# ============================================================
-
-def initialize_database():
-    """
-    Create:
-      candidate_pairs:
-          Original directed Wikipedia candidate pairs.
-
-      labels:
-          English and Dutch labels for candidate entities
-          and Wikidata properties.
-    """
-
-    conn = sqlite3.connect(SQLITE_PATH)
-
-    conn.execute("PRAGMA journal_mode=DELETE")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA temp_store=FILE")
-
+def init_db(conn):
     conn.execute("""
         CREATE TABLE IF NOT EXISTS candidate_pairs (
             source_qid TEXT NOT NULL,
@@ -255,1100 +20,260 @@ def initialize_database():
             PRIMARY KEY (source_qid, target_qid)
         )
     """)
-
     conn.execute("""
-        CREATE INDEX IF NOT EXISTS
-        idx_candidate_target
-        ON candidate_pairs(target_qid)
-    """)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS labels (
-            entity_id TEXT PRIMARY KEY,
-            label_en TEXT,
-            label_nl TEXT
+        CREATE TABLE IF NOT EXISTS candidate_qids (
+            qid TEXT PRIMARY KEY
         )
     """)
-
+    conn.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)")
     conn.commit()
 
-    return conn
+def meta_get(conn, key):
+    row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
 
+def meta_set(conn, key, value):
+    conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)", (key, str(value)))
+    conn.commit()
 
-def load_candidate_pairs(conn):
-    """
-    Load the Wikipedia candidate-pair dataset into SQLite.
+def load_candidate_pairs(client, conn):
+    init_db(conn)
+    if meta_get(conn, "candidate_pairs_loaded") == "1":
+        count = conn.execute("SELECT COUNT(*) FROM candidate_pairs").fetchone()[0]
+        if count == EXPECTED_CANDIDATE_PAIR_COUNT:
+            print(f"Candidate pairs already loaded: {count:,}")
+            return
 
-    This operation is performed only once per run.
-    The database is retained locally for checkpoint recovery.
-    """
+    keys = list_parquet_keys(client, CANDIDATE_PREFIX)
+    if not keys:
+        raise RuntimeError(f"No candidate Parquet files found under s3://{BUCKET}/{CANDIDATE_PREFIX}")
 
-    count = conn.execute(
-        "SELECT COUNT(*) FROM candidate_pairs"
-    ).fetchone()[0]
-
-    if count > 0:
-        logger.info(
-            "Candidate pairs already loaded: %d",
-            count,
+    for n, key in enumerate(keys, 1):
+        table = read_parquet_s3(client, key)
+        required = {"source_qid", "target_qid", "mention_count"}
+        missing = required - set(table.column_names)
+        if missing:
+            raise ValueError(f"{key} missing columns: {sorted(missing)}")
+        rows = zip(
+            table["source_qid"].to_pylist(),
+            table["target_qid"].to_pylist(),
+            table["mention_count"].to_pylist()
         )
-        return
-
-    logger.info("Loading candidate pairs from S3...")
-
-    dataset_path = f"{BUCKET}/{CANDIDATE_PREFIX}"
-
-    dataset = ds.dataset(
-        dataset_path,
-        filesystem=s3fs,
-        format="parquet",
-    )
-
-    scanner = dataset.scanner(
-        columns=[
-            "source_qid",
-            "target_qid",
-            "mention_count",
-        ],
-        batch_size=CANDIDATE_BATCH_SIZE,
-    )
-
-    cursor = conn.cursor()
-
-    total = 0
-
-    for batch in scanner.to_batches():
-
-        rows = list(zip(
-            batch.column("source_qid").to_pylist(),
-            batch.column("target_qid").to_pylist(),
-            batch.column("mention_count").to_pylist(),
-        ))
-
-        cursor.executemany("""
-            INSERT OR IGNORE INTO candidate_pairs
-            VALUES (?, ?, ?)
-        """, rows)
-
+        conn.executemany(
+            "INSERT OR IGNORE INTO candidate_pairs VALUES (?,?,?)", rows
+        )
         conn.commit()
+        if n % 10 == 0:
+            print(f"Loaded candidate files: {n:,}/{len(keys):,}")
 
-        total += len(rows)
-
-        logger.info(
-            "Loaded %d candidate-pair rows",
-            total,
+    count = conn.execute("SELECT COUNT(*) FROM candidate_pairs").fetchone()[0]
+    if count != EXPECTED_CANDIDATE_PAIR_COUNT:
+        raise RuntimeError(
+            f"Candidate pair count mismatch: expected {EXPECTED_CANDIDATE_PAIR_COUNT:,}, "
+            f"loaded {count:,}. Check candidate dataset and EXPECTED_CANDIDATE_PAIR_COUNT."
         )
 
-    logger.info(
-        "Finished loading candidate pairs."
-    )
-
-
-def load_candidate_qids(conn):
-    """
-    Load unique candidate QIDs into a Python set.
-
-    This allows us to avoid querying SQLite for labels
-    of every entity in the full Wikidata dump.
-    """
-
-    logger.info("Loading candidate entity IDs...")
-
-    result = set()
-
-    cursor = conn.execute("""
+    conn.execute("""
+        INSERT OR IGNORE INTO candidate_qids(qid)
         SELECT source_qid FROM candidate_pairs
         UNION
         SELECT target_qid FROM candidate_pairs
     """)
-
-    while True:
-        rows = cursor.fetchmany(100_000)
-
-        if not rows:
-            break
-
-        result.update(row[0] for row in rows)
-
-    logger.info(
-        "Loaded %d unique candidate entities",
-        len(result),
-    )
-
-    return result
-
-
-# ============================================================
-# LABEL EXTRACTION
-# ============================================================
-
-def extract_label(entity, language):
-    labels = entity.get("labels", {})
-
-    language_data = labels.get(language)
-
-    if not language_data:
-        return None
-
-    return language_data.get("value")
-
-
-def save_labels(conn, entity, entity_id, label_buffer):
-    """
-    Store labels only for:
-      - Candidate Q entities.
-      - Wikidata P properties.
-
-    We do not need labels for unrelated entities.
-    """
-
-    if not (
-        entity_id.startswith("Q")
-        or entity_id.startswith("P")
-    ):
-        return
-
-    label_en = extract_label(entity, "en")
-    label_nl = extract_label(entity, "nl")
-
-    if label_en is None and label_nl is None:
-        return
-
-    label_buffer.append((
-        entity_id,
-        label_en,
-        label_nl,
-    ))
-
-
-def flush_labels(conn, label_buffer):
-    if not label_buffer:
-        return
-
-    conn.executemany("""
-        INSERT INTO labels (
-            entity_id,
-            label_en,
-            label_nl
-        )
-        VALUES (?, ?, ?)
-
-        ON CONFLICT(entity_id)
-        DO UPDATE SET
-            label_en = excluded.label_en,
-            label_nl = excluded.label_nl
-    """, label_buffer)
-
     conn.commit()
+    meta_set(conn, "candidate_pairs_loaded", "1")
+    qcount = conn.execute("SELECT COUNT(*) FROM candidate_qids").fetchone()[0]
+    print(f"Candidate pairs: {count:,}; unique QIDs: {qcount:,}")
 
-    label_buffer.clear()
+def get_dump_identity(client):
+    head = client.head_object(Bucket=BUCKET, Key=WIKIDATA_KEY)
+    return {"etag": head.get("ETag", "").strip('"'), "size": head["ContentLength"]}
 
-
-# ============================================================
-# CANDIDATE LOOKUPS
-# ============================================================
-
-def get_candidate_neighbors(conn, qid):
-    """
-    For a current Wikidata subject QID, retrieve:
-
-      outgoing:
-          Candidate pairs where current QID is source.
-
-      incoming:
-          Candidate pairs where current QID is target.
-
-    The mention count is retained for each original
-    Wikipedia candidate direction.
-    """
-
-    outgoing = {
-        row[0]: row[1]
-        for row in conn.execute("""
-            SELECT target_qid, mention_count
-            FROM candidate_pairs
-            WHERE source_qid = ?
-        """, (qid,))
-    }
-
-    incoming = {
-        row[0]: row[1]
-        for row in conn.execute("""
-            SELECT source_qid, mention_count
-            FROM candidate_pairs
-            WHERE target_qid = ?
-        """, (qid,))
-    }
-
-    return outgoing, incoming
-
-
-# ============================================================
-# STATEMENT EXTRACTION
-# ============================================================
-
-def get_object_qid(statement):
-    """
-    Return the QID of a Wikidata entity-valued main snak.
-
-    Literal values and non-entity values are ignored.
-    """
-
-    mainsnak = statement.get("mainsnak", {})
-
-    if mainsnak.get("snaktype") != "value":
+def claim_entity_id(statement):
+    snak = (statement.get("mainsnak") or {})
+    if snak.get("snaktype") != "value":
         return None
-
-    datavalue = mainsnak.get("datavalue")
-
-    if not datavalue:
+    dv = (snak.get("datavalue") or {}).get("value")
+    if not isinstance(dv, dict):
         return None
-
-    value = datavalue.get("value", {})
-
-    if not isinstance(value, dict):
+    if dv.get("entity-type") not in ("item", "property"):
         return None
+    return dv.get("id")
 
-    object_id = value.get("id")
-
-    if (
-        isinstance(object_id, str)
-        and object_id.startswith("Q")
-        and object_id[1:].isdigit()
-    ):
-        return object_id
-
-    return None
-
-
-def json_default(obj):
-    if isinstance(obj, Decimal):
-        if obj == obj.to_integral_value():
-            return int(obj)
-        return float(obj)
-
-    raise TypeError(
-        f"Object of type {obj.__class__.__name__} "
-        "is not JSON serializable"
-    )
-
-
-def json_string(value):
-    if value is None:
-        return None
-
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        default=json_default,
-    )
-
-
-def create_relationship_record(
-    candidate_source,
-    candidate_target,
-    mention_count,
-    direction,
-    subject_qid,
-    property_id,
-    object_qid,
-    statement,
-):
-    """
-    Preserve the original Wikidata statement structure
-    while connecting it to the Wikipedia candidate pair.
-    """
-
+def make_relationship(candidate_source, candidate_target, mention_count,
+                      direction, subject, prop, obj, statement):
     return {
         "candidate_source_qid": candidate_source,
         "candidate_target_qid": candidate_target,
-        "candidate_mention_count": mention_count,
-
+        "candidate_mention_count": int(mention_count),
         "relationship_direction": direction,
-
-        "subject_qid": subject_qid,
-        "property_id": property_id,
-        "object_qid": object_qid,
-
+        "subject_qid": subject,
+        "property_id": prop,
+        "object_qid": obj,
         "statement_id": statement.get("id"),
         "rank": statement.get("rank"),
-
-        "qualifiers_json": json_string(
-            statement.get("qualifiers")
-        ),
-
-        "references_json": json_string(
-            statement.get("references")
-        ),
+        "qualifiers_json": json_compact(statement.get("qualifiers") or {}),
+        "references_json": json_compact(statement.get("references") or []),
     }
 
-
-def extract_entity_relationships(
-    entity,
-    conn,
-    candidate_qids,
-    records,
-    label_buffer,
-):
-    """
-    Process one Wikidata entity.
-
-    Only candidate entities are inspected for statements.
-    """
-
-    entity_id = entity.get("id")
-
-    if not isinstance(entity_id, str):
-        return
-
-    save_labels(
-        conn,
-        entity,
-        entity_id,
-        label_buffer,
-    )
-
-    if not entity_id.startswith("Q"):
-        return
-
-    if entity_id not in candidate_qids:
-        return
-
-    outgoing, incoming = get_candidate_neighbors(
-        conn,
-        entity_id,
-    )
-
-    if not outgoing and not incoming:
-        return
-
-    claims = entity.get("claims", {})
-
-    for property_id, statements in claims.items():
-
-        if not property_id.startswith("P"):
-            continue
-
-        for statement in statements:
-
-            object_qid = get_object_qid(statement)
-
-            if object_qid is None:
-                continue
-
-            # ----------------------------------------------
-            # Direction 1:
-            # Original Wikipedia candidate direction
-            #
-            # Candidate: current subject -> object
-            # Wikidata:  current subject -> object
-            # ----------------------------------------------
-
-            if object_qid in outgoing:
-
-                records.append(
-                    create_relationship_record(
-                        candidate_source=entity_id,
-                        candidate_target=object_qid,
-                        mention_count=outgoing[object_qid],
-                        direction="same",
-                        subject_qid=entity_id,
-                        property_id=property_id,
-                        object_qid=object_qid,
-                        statement=statement,
-                    )
-                )
-
-            # ----------------------------------------------
-            # Direction 2:
-            # Reverse of the original Wikipedia direction
-            #
-            # Candidate: object -> current subject
-            # Wikidata:  current subject -> object
-            # ----------------------------------------------
-
-            if object_qid in incoming:
-
-                records.append(
-                    create_relationship_record(
-                        candidate_source=object_qid,
-                        candidate_target=entity_id,
-                        mention_count=incoming[object_qid],
-                        direction="reverse",
-                        subject_qid=entity_id,
-                        property_id=property_id,
-                        object_qid=object_qid,
-                        statement=statement,
-                    )
-                )
-
-
-# ============================================================
-# STAGING OUTPUT
-# ============================================================
-
-STAGING_SCHEMA = pa.schema([
-    ("candidate_source_qid", pa.string()),
-    ("candidate_target_qid", pa.string()),
-    ("candidate_mention_count", pa.int64()),
-    ("relationship_direction", pa.string()),
-
-    ("subject_qid", pa.string()),
-    ("property_id", pa.string()),
-    ("object_qid", pa.string()),
-
-    ("statement_id", pa.string()),
-    ("rank", pa.string()),
-
-    ("qualifiers_json", pa.string()),
-    ("references_json", pa.string()),
-])
-
-
-def flush_relationship_records(
-    records,
-    batch_index,
-):
-    """
-    Write one intermediate Parquet batch, upload to S3,
-    and delete the local file.
-
-    Deterministic filenames make reprocessing after an
-    interrupted upload safe: the same batch is overwritten.
-    """
-
-    if not records:
-        return batch_index
-
-    table = pa.Table.from_pylist(
-        records,
-        schema=STAGING_SCHEMA,
-    )
-
-    local_path = (
-        TEMP_DIR /
-        f"staging-{batch_index:08d}.parquet"
-    )
-
-    output_key = (
-        STAGING_PREFIX +
-        f"part-{batch_index:08d}.parquet"
-    )
-
-    try:
-        pq.write_table(
-            table,
-            local_path,
-            compression="zstd",
-        )
-
-        upload_file(
-            local_path,
-            output_key,
-        )
-
-    finally:
-        cleanup_file(local_path)
-
-    logger.info(
-        "Uploaded staging batch %d (%d statements)",
-        batch_index,
-        len(records),
-    )
-
-    records.clear()
-
-    return batch_index + 1
-
-
-# ============================================================
-# CHECKPOINTED DUMP PROCESSING
-# ============================================================
-
-def process_wikidata_dump(
-    conn,
-    candidate_qids,
-    checkpoint,
-):
-    """
-    Stream the full compressed Wikidata dump.
-
-    Resume behavior:
-      - Reopens the dump from the beginning.
-      - Skips entities already covered by the checkpoint.
-      - Continues with the next staging batch.
-
-    Completed S3 staging batches are not duplicated.
-    """
-
-    entity_count = 0
-    batch_index = 0
-
-    if checkpoint:
-        entity_count = checkpoint.get(
-            "entity_count",
-            0,
-        )
-
-        batch_index = checkpoint.get(
-            "batch_index",
-            0,
-        )
-
-    logger.info(
-        "Starting dump processing. "
-        "Entities to skip: %d. Next batch: %d",
-        entity_count,
-        batch_index,
-    )
-
-    records = []
-    label_buffer = []
-
-    processed_since_checkpoint = 0
-
-    compressed_stream, decompressed_stream = (
-        open_wikidata_stream()
-    )
-
-    try:
-
-        for entity in ijson.items(
-            decompressed_stream,
-            "item",
-        ):
-
-            # ----------------------------------------------
-            # Resume from previous checkpoint
-            # ----------------------------------------------
-
-            if entity_count < (
-                checkpoint.get("entity_count", 0)
-                if checkpoint else 0
-            ):
-                entity_count += 1
-                continue
-
-            entity_count += 1
-            processed_since_checkpoint += 1
-
-            extract_entity_relationships(
-                entity=entity,
-                conn=conn,
-                candidate_qids=candidate_qids,
-                records=records,
-                label_buffer=label_buffer,
-            )
-
-            # ----------------------------------------------
-            # Flush relationship records
-            # ----------------------------------------------
-
-            if len(records) >= OUTPUT_BATCH_SIZE:
-
-                batch_index = flush_relationship_records(
-                    records,
-                    batch_index,
-                )
-
-            # ----------------------------------------------
-            # Periodic checkpoint
-            # ----------------------------------------------
-
-            if (
-                processed_since_checkpoint
-                >= ENTITY_CHECKPOINT_INTERVAL
-            ):
-
-                flush_labels(
-                    conn,
-                    label_buffer,
-                )
-
-                batch_index = flush_relationship_records(
-                    records,
-                    batch_index,
-                )
-
-                checkpoint_data = {
-                    "phase": "extract",
-                    "entity_count": entity_count,
-                    "batch_index": batch_index,
-                }
-
-                save_checkpoint(checkpoint_data)
-
-                processed_since_checkpoint = 0
-
-                logger.info(
-                    "Checkpoint saved. "
-                    "Entities processed: %d; "
-                    "staging batches: %d",
-                    entity_count,
-                    batch_index,
-                )
-
-            # ----------------------------------------------
-            # Periodic label commits
-            # ----------------------------------------------
-
-            elif (
-                len(label_buffer)
-                >= LABEL_COMMIT_INTERVAL
-            ):
-
-                flush_labels(
-                    conn,
-                    label_buffer,
-                )
-
-            # ----------------------------------------------
-            # Progress
-            # ----------------------------------------------
-
-            if entity_count % 100_000 == 0:
-
-                logger.info(
-                    "Processed %d Wikidata entities; "
-                    "%d relationship batches uploaded",
-                    entity_count,
-                    batch_index,
-                )
-
-        # --------------------------------------------------
-        # Final flush
-        # --------------------------------------------------
-
-        flush_labels(
-            conn,
-            label_buffer,
-        )
-
-        batch_index = flush_relationship_records(
-            records,
-            batch_index,
-        )
-
-        save_checkpoint({
-            "phase": "enrich",
-            "entity_count": entity_count,
-            "batch_index": batch_index,
-            "enrich_index": 0,
-        })
-
-        logger.info(
-            "Wikidata dump processing completed. "
-            "Entities: %d; relationship batches: %d",
-            entity_count,
-            batch_index,
-        )
-
-    finally:
-        decompressed_stream.close()
-        compressed_stream.close()
-
-
-# ============================================================
-# LABEL LOOKUP
-# ============================================================
-
-def lookup_labels(conn, entity_ids):
-    """
-    Retrieve labels in batches to stay within SQLite's
-    SQL variable limit.
-    """
-
-    unique_ids = list(set(
-        entity_id
-        for entity_id in entity_ids
-        if entity_id
-    ))
-
-    result = {}
-
-    for start in range(0, len(unique_ids), 500):
-
-        chunk = unique_ids[start:start + 500]
-
-        placeholders = ",".join(
-            "?" for _ in chunk
-        )
-
-        query = f"""
-            SELECT entity_id, label_en, label_nl
-            FROM labels
-            WHERE entity_id IN ({placeholders})
-        """
-
-        for entity_id, label_en, label_nl in conn.execute(
-            query,
-            chunk,
-        ):
-
-            result[entity_id] = (
-                label_en,
-                label_nl,
-            )
-
-    return result
-
-
-# ============================================================
-# FINAL OUTPUT ENRICHMENT
-# ============================================================
-
-def enrich_staging_file(
-    conn,
-    staging_key,
-    output_index,
-):
-    """
-    Add English and Dutch labels to a staging Parquet file.
-    Upload the enriched final dataset to S3.
-    """
-
-    s3_path = f"{BUCKET}/{staging_key}"
-
-    table = pq.read_table(
-        s3_path,
-        filesystem=s3fs,
-    )
-
-    subjects = table["subject_qid"].to_pylist()
-    properties = table["property_id"].to_pylist()
-    objects = table["object_qid"].to_pylist()
-
-    entity_ids = (
-        subjects +
-        properties +
-        objects
-    )
-
-    labels = lookup_labels(
-        conn,
-        entity_ids,
-    )
-
-    subject_en = []
-    subject_nl = []
-
-    property_en = []
-    property_nl = []
-
-    object_en = []
-    object_nl = []
-
-    for qid in subjects:
-        en, nl = labels.get(qid, (None, None))
-        subject_en.append(en)
-        subject_nl.append(nl)
-
-    for pid in properties:
-        en, nl = labels.get(pid, (None, None))
-        property_en.append(en)
-        property_nl.append(nl)
-
-    for qid in objects:
-        en, nl = labels.get(qid, (None, None))
-        object_en.append(en)
-        object_nl.append(nl)
-
-    table = table.append_column(
-        "subject_label_en",
-        pa.array(subject_en, type=pa.string()),
-    )
-
-    table = table.append_column(
-        "subject_label_nl",
-        pa.array(subject_nl, type=pa.string()),
-    )
-
-    table = table.append_column(
-        "property_label_en",
-        pa.array(property_en, type=pa.string()),
-    )
-
-    table = table.append_column(
-        "property_label_nl",
-        pa.array(property_nl, type=pa.string()),
-    )
-
-    table = table.append_column(
-        "object_label_en",
-        pa.array(object_en, type=pa.string()),
-    )
-
-    table = table.append_column(
-        "object_label_nl",
-        pa.array(object_nl, type=pa.string()),
-    )
-
-    local_path = (
-        TEMP_DIR /
-        f"relationships-{output_index:08d}.parquet"
-    )
-
-    output_key = (
-        RELATIONSHIP_PREFIX +
-        f"part-{output_index:08d}.parquet"
-    )
-
-    try:
-        pq.write_table(
-            table,
-            local_path,
-            compression="zstd",
-        )
-
-        upload_file(
-            local_path,
-            output_key,
-        )
-
-    finally:
-        cleanup_file(local_path)
-
-    logger.info(
-        "Uploaded enriched relationship part %d (%d records)",
-        output_index,
-        table.num_rows,
-    )
-
-
-def enrich_all_staging_files(conn, checkpoint):
-    """
-    Read intermediate files, add bilingual labels,
-    and upload final relationship Parquet files.
-
-    Enrichment is checkpointed separately.
-    """
-
-    staging_files = list_s3_parquet_files(
-        STAGING_PREFIX
-    )
-
-    logger.info(
-        "Found %d staging files",
-        len(staging_files),
-    )
-
-    start_index = 0
-
-    if checkpoint:
-        start_index = checkpoint.get(
-            "enrich_index",
-            0,
-        )
-
-    for index in range(
-        start_index,
-        len(staging_files),
-    ):
-
-        enrich_staging_file(
-            conn=conn,
-            staging_key=staging_files[index],
-            output_index=index,
-        )
-
-        # The output filename is deterministic.
-        # If interrupted before this checkpoint, the
-        # corresponding output file is safely overwritten.
-
-        save_checkpoint({
-            "phase": "enrich",
-            "entity_count": checkpoint.get(
-                "entity_count", 0
-            ),
-            "batch_index": len(staging_files),
-            "enrich_index": index + 1,
-        })
-
-        cleanup_temp_directory()
-
-    logger.info(
-        "All relationship files enriched successfully."
-    )
-
-
-# ============================================================
-# INITIALIZATION AND RESET
-# ============================================================
-
-def reset_everything():
-    logger.warning("RESET_RUN=True: starting from scratch.")
-
-    delete_s3_prefix(STAGING_PREFIX)
-    delete_s3_prefix(RELATIONSHIP_PREFIX)
-
-    s3.delete_object(
-        Bucket=BUCKET,
-        Key=CHECKPOINT_KEY,
-    )
-
-    cleanup_database_files()
-    cleanup_temp_directory()
-
-
-def check_resume_state(checkpoint):
-    """
-    A checkpoint is useful only if its local SQLite database
-    is still available.
-    """
-
-    if checkpoint and not SQLITE_PATH.exists():
-        raise RuntimeError(
-            "An S3 checkpoint exists, but the local SQLite "
-            "database is missing. The run cannot resume safely. "
-            "Set RESET_RUN=True to restart from scratch."
-        )
-
-    if not checkpoint:
-
-        existing_stage = list_s3_parquet_files(
-            STAGING_PREFIX
-        )
-
-        existing_output = list_s3_parquet_files(
-            RELATIONSHIP_PREFIX
-        )
-
-        if existing_stage or existing_output:
-            raise RuntimeError(
-                "Output files exist but no checkpoint was found. "
-                "Inspect the previous run or set RESET_RUN=True."
-            )
-
-
-# ============================================================
-# MAIN
-# ============================================================
+def flush_outputs(client, relationship_buffer, label_buffer,
+                  relationship_index, label_index):
+    if relationship_buffer:
+        key = f"{STAGING_PREFIX}part-{relationship_index:08d}.parquet"
+        write_records_s3(client, key, relationship_buffer, STAGING_SCHEMA)
+        print(f"Uploaded {len(relationship_buffer):,} statements -> {key}")
+        relationship_index += 1
+    if label_buffer:
+        key = f"{LABELS_PREFIX}part-{label_index:08d}.parquet"
+        write_records_s3(client, key, label_buffer, LABEL_SCHEMA)
+        print(f"Uploaded {len(label_buffer):,} labels -> {key}")
+        label_index += 1
+    return relationship_index, label_index
 
 def main():
+    ensure_local_dir()
+    client = s3_client()
+    conn = sqlite3.connect(EXTRACT_DB)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=FILE")
+    load_candidate_pairs(client, conn)
 
-    prepare_local_storage()
-    cleanup_temp_directory()
+    identity = get_dump_identity(client)
+    checkpoint = get_json_s3(client, CHECKPOINT_KEY)
+    if checkpoint:
+        if checkpoint.get("dump_identity") != identity:
+            raise RuntimeError("The Wikidata dump ETag/size differs from the checkpoint. Use a fresh output prefix.")
+        if checkpoint.get("pipeline_version") != PIPELINE_VERSION:
+            raise RuntimeError("Pipeline version differs from checkpoint. Use a fresh output prefix.")
+        entity_count = int(checkpoint["entity_count"])
+        relationship_index = int(checkpoint["relationship_batch_index"])
+        label_index = int(checkpoint["label_batch_index"])
+        print(f"Resuming after {entity_count:,} Wikidata entities")
+    else:
+        entity_count = relationship_index = label_index = 0
+        print("Starting extraction from the beginning")
 
-    logger.info("=" * 60)
-    logger.info("WIKIDATA RELATIONSHIP EXTRACTION")
-    logger.info("=" * 60)
+    response = client.get_object(Bucket=BUCKET, Key=WIKIDATA_KEY)
+    decompressed = bz2.BZ2File(response["Body"], "rb")
 
-    logger.info(
-        "Input: s3://%s/%s",
-        BUCKET,
-        WIKIDATA_KEY,
-    )
-
-    logger.info(
-        "Candidates: s3://%s/%s",
-        BUCKET,
-        CANDIDATE_PREFIX,
-    )
-
-    logger.info(
-        "Output: s3://%s/%s",
-        BUCKET,
-        RELATIONSHIP_PREFIX,
-    )
-
-    # --------------------------------------------------------
-    # 1. Optional reset
-    # --------------------------------------------------------
-
-    if RESET_RUN:
-        reset_everything()
-
-    # --------------------------------------------------------
-    # 2. Load checkpoint
-    # --------------------------------------------------------
-
-    checkpoint = load_checkpoint()
-
-    if checkpoint and checkpoint.get("phase") == "complete":
-        logger.info(
-            "This extraction has already completed."
-        )
-        return
-
-    check_resume_state(checkpoint)
-
-    # --------------------------------------------------------
-    # 3. Initialize database
-    # --------------------------------------------------------
-
-    conn = initialize_database()
+    relationship_buffer = []
+    label_buffer = []
+    processed = 0
 
     try:
+        for entity in ijson.items(decompressed, "item"):
+            processed += 1
 
-        load_candidate_pairs(conn)
+            # Report progress while replaying previously processed entities.
+            if processed <= entity_count:
+                if processed % 100_000 == 0:
+                    print(
+                        f"Resuming: skipping previously processed entities "
+                        f"{processed:,}/{entity_count:,}",
+                        flush=True,
+                    )
+                continue
 
-        candidate_qids = load_candidate_qids(conn)
+            # Normal extraction starts here.
 
-        # ----------------------------------------------------
-        # 4. Extract matching statements
-        # ----------------------------------------------------
+            qid = entity.get("id")
+            if not isinstance(qid, str):
+                continue
 
-        if not checkpoint or checkpoint.get("phase") == "extract":
+            is_candidate = conn.execute(
+                "SELECT 1 FROM candidate_qids WHERE qid=?", (qid,)
+            ).fetchone() is not None
 
-            process_wikidata_dump(
-                conn=conn,
-                candidate_qids=candidate_qids,
-                checkpoint=checkpoint,
-            )
+            # Candidate item labels plus labels for every property entity.
+            if (qid.startswith("Q") and is_candidate) or qid.startswith("P"):
+                label_row = extract_labels(entity)
+                if label_row["entity_id"]:
+                    label_buffer.append(label_row)
 
-            checkpoint = load_checkpoint()
+            # Only item subjects can match our QID-to-QID candidate pairs.
+            if qid.startswith("Q") and is_candidate:
+                claims = entity.get("claims") or {}
+                for prop, statements in claims.items():
+                    if not prop.startswith("P"):
+                        continue
+                    for statement in statements or []:
+                        object_qid = claim_entity_id(statement)
+                        if not object_qid or not object_qid.startswith("Q"):
+                            continue
 
-        # ----------------------------------------------------
-        # 5. Enrich labels
-        # ----------------------------------------------------
+                        outgoing = conn.execute(
+                            "SELECT target_qid, mention_count FROM candidate_pairs "
+                            "WHERE source_qid=? AND target_qid=?",
+                            (qid, object_qid)
+                        ).fetchone()
+                        if outgoing:
+                            relationship_buffer.append(make_relationship(
+                                qid, object_qid, outgoing[1], "same",
+                                qid, prop, object_qid, statement
+                            ))
 
-        if checkpoint.get("phase") == "enrich":
+                        incoming = conn.execute(
+                            "SELECT source_qid, mention_count FROM candidate_pairs "
+                            "WHERE source_qid=? AND target_qid=?",
+                            (object_qid, qid)
+                        ).fetchone()
+                        if incoming:
+                            relationship_buffer.append(make_relationship(
+                                object_qid, qid, incoming[1], "reverse",
+                                qid, prop, object_qid, statement
+                            ))
 
-            enrich_all_staging_files(
-                conn=conn,
-                checkpoint=checkpoint,
-            )
+            if processed % 10_000 == 0:
+                print(
+                    f"Entities scanned: {processed:,}; "
+                    f"new relationships buffered: {len(relationship_buffer):,}; "
+                    f"labels buffered: {len(label_buffer):,}"
+                )
 
-        # ----------------------------------------------------
-        # 6. Mark completion
-        # ----------------------------------------------------
+            if processed % ENTITY_CHECKPOINT_INTERVAL == 0:
+                relationship_index, label_index = flush_outputs(
+                    client, relationship_buffer, label_buffer,
+                    relationship_index, label_index
+                )
+                relationship_buffer.clear()
+                label_buffer.clear()
+                checkpoint = {
+                    "pipeline_version": PIPELINE_VERSION,
+                    "dump_identity": identity,
+                    "entity_count": processed,
+                    "relationship_batch_index": relationship_index,
+                    "label_batch_index": label_index,
+                }
+                put_json_s3(client, CHECKPOINT_KEY, checkpoint)
+                print(f"Checkpoint saved at entity {processed:,}")
 
-        save_checkpoint({
-            "phase": "complete",
-        })
-
-        logger.info("=" * 60)
-        logger.info("PROCESSING COMPLETED SUCCESSFULLY")
-        logger.info("=" * 60)
-
-        logger.info(
-            "Final output: s3://%s/%s",
-            BUCKET,
-            RELATIONSHIP_PREFIX,
+        # Final partial batch
+        relationship_index, label_index = flush_outputs(
+            client, relationship_buffer, label_buffer,
+            relationship_index, label_index
         )
-
-        # ----------------------------------------------------
-        # 7. Remove intermediate S3 staging data
-        # ----------------------------------------------------
-
-        delete_s3_prefix(STAGING_PREFIX)
-
+        final_checkpoint = {
+            "pipeline_version": PIPELINE_VERSION,
+            "dump_identity": identity,
+            "entity_count": processed,
+            "relationship_batch_index": relationship_index,
+            "label_batch_index": label_index,
+        }
+        put_json_s3(client, CHECKPOINT_KEY, final_checkpoint)
+        put_json_s3(client, COMPLETE_KEY, {
+            **final_checkpoint,
+            "status": "complete",
+            "staging_files": len(list_parquet_keys(client, STAGING_PREFIX)),
+            "label_files": len(list_parquet_keys(client, LABELS_PREFIX)),
+        })
+        print("Extraction completed successfully.")
     finally:
+        decompressed.close()
         conn.close()
 
-    # --------------------------------------------------------
-    # 8. Remove local database after successful completion
-    # --------------------------------------------------------
-
-    if load_checkpoint().get("phase") == "complete":
-        cleanup_database_files()
-        cleanup_temp_directory()
-
-        logger.info(
-            "Local SQLite database and temporary files removed."
-        )
-
-
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted. Restarting will resume from the last saved checkpoint.")
+        sys.exit(130)

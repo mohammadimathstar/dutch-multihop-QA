@@ -1,0 +1,9 @@
+2026-12-01 10:58:26,125 [INFO] Found credentials in shared credentials file: ~/.aws/credentials
+2026-12-01 10:58:26,226 [INFO] =================================================================
+2026-12-01 10:58:26,227 [INFO] WIKIDATA RELATIONSHIP EXTRACTION
+2026-12-01 10:58:26,227 [INFO] =================================================================
+2026-12-01 10:58:26,227 [INFO] Input: s3://dump-download-wikimedia-bucket/raw/wikidata/latest-all.json.bz2
+2026-12-01 10:58:26,227 [INFO] Candidates: s3://dump-download-wikimedia-bucket/processed/wikidata/nl/wikipedia-candidates-20261001/candidate-pairs/
+2026-12-01 10:58:26,227 [INFO] Output: s3://dump-download-wikimedia-bucket/processed/wikidata/nl/wikidata-relationships-20261001/relationships/
+2026-12-01 10:58:37,321 [INFO] Candidate pairs already loaded and verified: 22,150,777
+2026-12-01 10:58:37,321 [INFO] Loading candidate entity IDs...

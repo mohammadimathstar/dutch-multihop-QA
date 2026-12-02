@@ -1,0 +1,4 @@
+aws_region       = "eu-central-1"
+aws_profile      = "default"
+public_key_path  = "/path/to/your/ssh-key.pub"
+ssh_allowed_cidr = "YOUR_PUBLIC_IP/32"
