@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 
-from wikidata_pipeline_common import *
+from .wikidata_pipeline_common import *
 
 def build_label_index(client, conn):
     conn.execute("""
