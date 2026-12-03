@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import bz2
+import os
 import json
 import sqlite3
 import sys
@@ -10,6 +11,15 @@ from pathlib import Path
 import ijson
 
 from .wikidata_pipeline_common import *
+
+
+LOCAL_DUMP_PATH = Path(
+    os.environ.get(
+        "WIKIDATA_DUMP_PATH",
+        "/data/latest-all.json.bz2"
+    )
+)
+
 
 def init_db(conn):
     conn.execute("""
@@ -153,8 +163,23 @@ def main():
         entity_count = relationship_index = label_index = 0
         print("Starting extraction from the beginning")
 
-    response = client.get_object(Bucket=BUCKET, Key=WIKIDATA_KEY)
-    decompressed = bz2.BZ2File(response["Body"], "rb")
+    if not LOCAL_DUMP_PATH.is_file():
+        raise FileNotFoundError(
+            f"Local Wikidata dump not found: {LOCAL_DUMP_PATH}"
+        )
+
+    local_size = LOCAL_DUMP_PATH.stat().st_size
+
+    if local_size != identity["size"]:
+        raise RuntimeError(
+            f"Local dump size mismatch: expected {identity['size']:,} bytes, "
+            f"found {local_size:,} bytes."
+        )
+
+    print(f"Reading local Wikidata dump: {LOCAL_DUMP_PATH}")
+    print(f"Dump size: {local_size:,} bytes")
+
+    decompressed = bz2.BZ2File(LOCAL_DUMP_PATH, "rb")
 
     relationship_buffer = []
     label_buffer = []

@@ -1,6 +1,8 @@
 """Shared configuration and utilities for the Dutch Wikipedia/Wikidata pipeline."""
 from __future__ import annotations
-
+import json
+import os
+from pathlib import Path
 import json
 from pathlib import Path
 from typing import Iterable
@@ -31,7 +33,12 @@ RELATIONSHIP_PREFIX = OUTPUT_PREFIX + "relationships/"
 CHECKPOINT_KEY = OUTPUT_PREFIX + "checkpoints/extraction.json"
 COMPLETE_KEY = OUTPUT_PREFIX + "checkpoints/extraction-complete.json"
 
-LOCAL_DIR = Path("data/temp/wikidata_relationship_pipeline")
+LOCAL_DIR = Path(
+    os.environ.get(
+        "WIKIDATA_PIPELINE_DIR",
+        "data/temp/wikidata_relationship_pipeline",
+    )
+)
 EXTRACT_DB = LOCAL_DIR / "extract.sqlite"
 ENRICH_DB = LOCAL_DIR / "enrich.sqlite"
 
